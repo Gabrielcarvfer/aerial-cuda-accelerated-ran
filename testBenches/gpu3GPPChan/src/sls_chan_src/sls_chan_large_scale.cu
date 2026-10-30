@@ -17,6 +17,7 @@
 
 #include "sls_chan.cuh"
 #include "sls_table.h"
+#include "sls_chan_crn_field.cuh"
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 #include <curand.h>
@@ -746,116 +747,6 @@ inline float getScalingFactorZoaZod(const uint16_t nCluster) {
     throw std::runtime_error("Cluster count not found in table for ZOA/ZOD scaling");
 }
 
-// Function to generate spatially correlated random numbers
-inline void genCRN(float maxX, float minX, float maxY, float minY, 
-                  float corrDist, std::mt19937& gen,
-                  std::normal_distribution<float>& normalDist,
-                  std::vector<std::vector<float>>& crn) {
-    // Calculate padding based on correlation distance (3*CorrDist as in MATLAB)
-    float D = 3.0f * corrDist;
-    
-    // Calculate grid dimensions with padding
-    int nX = static_cast<int>(std::round(maxX - minX + 1.0f + 2.0f * D));
-    int nY = static_cast<int>(std::round(maxY - minY + 1.0f + 2.0f * D));
-    
-    // Create exponential correlation filter
-    std::vector<float> h;
-    if (corrDist == 0.0f) {
-        h = {1.0f};
-    } else {
-        h.resize(2 * static_cast<int>(D) + 1);
-        for (int i = 0; i < h.size(); i++) {
-            h[i] = std::exp(-std::abs(static_cast<float>(i - static_cast<int>(D))) / corrDist);
-        }
-    }
-    
-    // Generate Gaussian noise
-    std::vector<std::vector<float>> gn(nX, std::vector<float>(nY));
-    for (int i = 0; i < nX; i++) {
-        for (int j = 0; j < nY; j++) {
-            gn[i][j] = normalDist(gen);
-        }
-    }
-    
-    // Valid convolution: only compute the non-padded region
-    int L = h.size();
-    // Convolve rows (valid)
-    std::vector<std::vector<float>> temp(nX, std::vector<float>(nY - L + 1, 0.0f));
-    for (int i = 0; i < nX; ++i)
-        for (int j = 0; j <= nY - L; ++j)
-            for (int k = 0; k < L; ++k)
-                temp[i][j] += gn[i][j + k] * h[k];
-
-    // Convolve columns (valid)
-    crn.resize(nX - L + 1, std::vector<float>(nY - L + 1, 0.0f));
-    for (int j = 0; j < temp[0].size(); ++j)
-        for (int i = 0; i <= nX - L; ++i)
-            for (int k = 0; k < L; ++k)
-                crn[i][j] += temp[i + k][j] * h[k];
-    
-    // Power normalization
-    float power = 0.0f;
-    for (const auto& row : crn) {
-        for (float val : row) {
-            power += val * val;
-        }
-    }
-    power = std::sqrt(power / (crn.size() * crn[0].size()));
-    
-    for (auto& row : crn) {
-        for (float& val : row) {
-            val /= power;
-        }
-    }
-}
-
-// Function to get LSP value at a specific location
-inline float getLspAtLocation(float x, float y, float maxX, float minX, float maxY, float minY, const std::vector<std::vector<float>>& crn) {
-    if (crn.empty() || crn[0].empty()) return 0.0f;
-
-    // Calculate the normalized position within the grid
-    constexpr float kMinDomainExtent = 1e-6f;
-    const float rangeX = maxX - minX;
-    const float rangeY = maxY - minY;
-    float normX = (rangeX < kMinDomainExtent) ? 0.5f : (x - minX) / rangeX;
-    float normY = (rangeY < kMinDomainExtent) ? 0.5f : (y - minY) / rangeY;
-
-    // Clamp normalized coordinates to [0, 1] to match GPU boundary handling
-    if (normX < 0.0f) normX = 0.0f;
-    if (normX > 1.0f) normX = 1.0f;
-    if (normY < 0.0f) normY = 0.0f;
-    if (normY > 1.0f) normY = 1.0f;
-    
-    // Map to grid indices
-    int nX = crn.size();
-    int nY = crn[0].size();
-    
-    float gridX = normX * (nX - 1);
-    float gridY = normY * (nY - 1);
-    
-    // Get the four nearest grid points
-    int x0 = static_cast<int>(std::floor(gridX));
-    int y0 = static_cast<int>(std::floor(gridY));
-    int x1 = std::min(x0 + 1, nX - 1);
-    int y1 = std::min(y0 + 1, nY - 1);
-    
-    // Get the fractional parts for interpolation
-    float dx = gridX - x0;
-    float dy = gridY - y0;
-    
-    // Perform bilinear interpolation
-    float v00 = crn[x0][y0];
-    float v10 = crn[x1][y0];
-    float v01 = crn[x0][y1];
-    float v11 = crn[x1][y1];
-    
-    float v0 = v00 * (1.0f - dx) + v10 * dx;
-    float v1 = v01 * (1.0f - dx) + v11 * dx;
-    
-    return v0 * (1.0f - dy) + v1 * dy;
-}
-
-
 template <typename Tscalar, typename Tcomplex>
 void slsChan<Tscalar, Tcomplex>::calCmnLinkParams()
 {
@@ -1309,15 +1200,8 @@ void slsChan<Tscalar, Tcomplex>::calCmnLinkParams()
 template <typename Tscalar, typename Tcomplex>
 void slsChan<Tscalar, Tcomplex>::generateCRN()
 {
-    // Generate spatially correlated random numbers for LOS, NLOS, and O2I cases
-    // Create independent CRN fields for each site to model independent shadow fading between sites
-    const uint16_t nSite = m_topology.nSite;
-    
-    m_crnLos.resize(nSite);
-    m_crnNlos.resize(nSite);
-    m_crnO2i.resize(nSite);
-
-    // Select appropriate correlation distances based on scenario
+    // Independent fields per drop, site, condition class and LSP (sls_chan_crn_field.cuh);
+    // independent fields per site model independent shadow fading between sites
     const CorrDist& corr_dist_los = (m_sysConfig->scenario == scenario_t::UMa) ? CORR_DIST_UMA_LOS :
                                 (m_sysConfig->scenario == scenario_t::UMi) ? CORR_DIST_UMI_LOS : CORR_DIST_RMA_LOS;
     const CorrDist& corr_dist_nlos = (m_sysConfig->scenario == scenario_t::UMa) ? CORR_DIST_UMA_NLOS :
@@ -1325,52 +1209,26 @@ void slsChan<Tscalar, Tcomplex>::generateCRN()
     const CorrDist& corr_dist_o2i = (m_sysConfig->scenario == scenario_t::UMa) ? CORR_DIST_UMA_O2I :
                                     (m_sysConfig->scenario == scenario_t::UMi) ? CORR_DIST_UMI_O2I : CORR_DIST_RMA_O2I;
 
-    // Generate independent CRN fields for each site
-    // Conditionally include Delta Tau (DT) CRN only if enable_propagation_delay is enabled
-    const bool includeDeltaTau = (m_sysConfig->enable_propagation_delay != 0);
-    const uint32_t nLspLos = includeDeltaTau ? 8 : 7;   // 7 LSPs + optional DT
-    const uint32_t nLspNlos = includeDeltaTau ? 7 : 6;  // 6 LSPs + optional DT (no K)
-    const uint32_t nLspO2i = includeDeltaTau ? 7 : 6;   // 6 LSPs + optional DT (no K)
-    
-    for (uint16_t siteIdx = 0; siteIdx < nSite; siteIdx++) {
-        m_crnLos[siteIdx].resize(nLspLos);
-        m_crnNlos[siteIdx].resize(nLspNlos);
-        m_crnO2i[siteIdx].resize(nLspO2i);
-        
-        // Generate CRN for LOS case for this site
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.sf, m_gen, m_normalDist, m_crnLos[siteIdx][0]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.k, m_gen, m_normalDist, m_crnLos[siteIdx][1]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.ds, m_gen, m_normalDist, m_crnLos[siteIdx][2]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.asd, m_gen, m_normalDist, m_crnLos[siteIdx][3]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.asa, m_gen, m_normalDist, m_crnLos[siteIdx][4]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.zsd, m_gen, m_normalDist, m_crnLos[siteIdx][5]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.zsa, m_gen, m_normalDist, m_crnLos[siteIdx][6]);
-        if (includeDeltaTau) {
-            genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_los.dt, m_gen, m_normalDist, m_crnLos[siteIdx][7]);  // Delta Tau
-        }
+    const float los[8] = {corr_dist_los.sf, corr_dist_los.k, corr_dist_los.ds, corr_dist_los.asd,
+                          corr_dist_los.asa, corr_dist_los.zsd, corr_dist_los.zsa, corr_dist_los.dt};
+    const float nlos[7] = {corr_dist_nlos.sf, corr_dist_nlos.ds, corr_dist_nlos.asd, corr_dist_nlos.asa,
+                           corr_dist_nlos.zsd, corr_dist_nlos.zsa, corr_dist_nlos.dt};
+    const float o2i[7] = {corr_dist_o2i.sf, corr_dist_o2i.ds, corr_dist_o2i.asd, corr_dist_o2i.asa,
+                          corr_dist_o2i.zsd, corr_dist_o2i.zsa, corr_dist_o2i.dt};
+    std::copy(los, los + 8, m_crnCorrDist[CRN_CLASS_LOS]);
+    std::copy(nlos, nlos + 7, m_crnCorrDist[CRN_CLASS_NLOS]);
+    std::copy(o2i, o2i + 7, m_crnCorrDist[CRN_CLASS_O2I]);
 
-        // Generate CRN for NLOS case for this site
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.sf, m_gen, m_normalDist, m_crnNlos[siteIdx][0]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.ds, m_gen, m_normalDist, m_crnNlos[siteIdx][1]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.asd, m_gen, m_normalDist, m_crnNlos[siteIdx][2]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.asa, m_gen, m_normalDist, m_crnNlos[siteIdx][3]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.zsd, m_gen, m_normalDist, m_crnNlos[siteIdx][4]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.zsa, m_gen, m_normalDist, m_crnNlos[siteIdx][5]);
-        if (includeDeltaTau) {
-            genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_nlos.dt, m_gen, m_normalDist, m_crnNlos[siteIdx][6]);  // Delta Tau
-        }
+    m_crnBaseKey = crnFieldBaseKey(m_randSeed, m_crnGeneration++);
+}
 
-        // Generate CRN for O2I case for this site
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.sf, m_gen, m_normalDist, m_crnO2i[siteIdx][0]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.ds, m_gen, m_normalDist, m_crnO2i[siteIdx][1]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.asd, m_gen, m_normalDist, m_crnO2i[siteIdx][2]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.asa, m_gen, m_normalDist, m_crnO2i[siteIdx][3]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.zsd, m_gen, m_normalDist, m_crnO2i[siteIdx][4]);
-        genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.zsa, m_gen, m_normalDist, m_crnO2i[siteIdx][5]);
-        if (includeDeltaTau) {
-            genCRN(m_maxX, m_minX, m_maxY, m_minY, corr_dist_o2i.dt, m_gen, m_normalDist, m_crnO2i[siteIdx][6]);  // Delta Tau
-        }
-    }
+template <typename Tscalar, typename Tcomplex>
+float slsChan<Tscalar, Tcomplex>::sampleCrn(uint32_t siteIdx, uint32_t cls, uint32_t lsp,
+                                            float x, float y, float z) const
+{
+    const uint32_t region = crnFieldRegion(cls == CRN_CLASS_O2I, z);
+    return crnFieldSample(crnFieldKey(m_crnBaseKey, siteIdx, cls, lsp, region), x, y,
+                          m_crnCorrDist[cls][lsp]);
 }
 
 template <typename Tscalar, typename Tcomplex>
@@ -1470,6 +1328,7 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
             // Get spatially correlated random numbers for each LSP
             float & utX = m_topology.utParams[ueIdx].loc.x;
             float & utY = m_topology.utParams[ueIdx].loc.y;
+            const float utZ = m_topology.utParams[ueIdx].loc.z;
             uint8_t & isLos = m_linkParams[linkIdx].losInd;
             bool isIndoor = (m_topology.utParams[ueIdx].outdoor_ind == 0);
             
@@ -1478,28 +1337,28 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
             if (isIndoor) {
                 // For indoor UEs, always use O2I correlation regardless of LOS/NLOS
                 // Use site-specific CRN to get independent shadow fading per site
-                r_SF = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][0]);
+                r_SF = sampleCrn(siteIdx, CRN_CLASS_O2I, 0, utX, utY, utZ);
                 r_K = 0.0f;  // K-factor not applicable for O2I
-                r_DS = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][1]);
-                r_ASD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][2]);
-                r_ASA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][3]);
-                r_ZSD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][4]);
-                r_ZSA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][5]);
+                r_DS = sampleCrn(siteIdx, CRN_CLASS_O2I, 1, utX, utY, utZ);
+                r_ASD = sampleCrn(siteIdx, CRN_CLASS_O2I, 2, utX, utY, utZ);
+                r_ASA = sampleCrn(siteIdx, CRN_CLASS_O2I, 3, utX, utY, utZ);
+                r_ZSD = sampleCrn(siteIdx, CRN_CLASS_O2I, 4, utX, utY, utZ);
+                r_ZSA = sampleCrn(siteIdx, CRN_CLASS_O2I, 5, utX, utY, utZ);
                 if (includeDeltaTau) {
-                    r_DT = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnO2i[siteIdx][6]);  // Delta Tau
+                    r_DT = sampleCrn(siteIdx, CRN_CLASS_O2I, 6, utX, utY, utZ);  // Delta Tau
                 }
             } else {
                 // For outdoor UEs, use LOS/NLOS correlation
                 // Use site-specific CRN to get independent shadow fading per site
-                r_SF = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][0] : m_crnNlos[siteIdx][0]);
-                r_K = isLos ? getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, m_crnLos[siteIdx][1]) : 0.0f;
-                r_DS = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][2] : m_crnNlos[siteIdx][1]);
-                r_ASD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][3] : m_crnNlos[siteIdx][2]);
-                r_ASA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][4] : m_crnNlos[siteIdx][3]);
-                r_ZSD = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][5] : m_crnNlos[siteIdx][4]);
-                r_ZSA = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][6] : m_crnNlos[siteIdx][5]);
+                r_SF = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 0, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 0, utX, utY, utZ);
+                r_K = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 1, utX, utY, utZ) : 0.0f;
+                r_DS = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 2, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 1, utX, utY, utZ);
+                r_ASD = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 3, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 2, utX, utY, utZ);
+                r_ASA = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 4, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 3, utX, utY, utZ);
+                r_ZSD = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 5, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 4, utX, utY, utZ);
+                r_ZSA = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 6, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 5, utX, utY, utZ);
                 if (includeDeltaTau) {
-                    r_DT = getLspAtLocation(utX, utY, m_maxX, m_minX, m_maxY, m_minY, isLos ? m_crnLos[siteIdx][7] : m_crnNlos[siteIdx][6]);  // Delta Tau
+                    r_DT = isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 7, utX, utY, utZ) : sampleCrn(siteIdx, CRN_CLASS_NLOS, 6, utX, utY, utZ);  // Delta Tau
                 }
             }
             

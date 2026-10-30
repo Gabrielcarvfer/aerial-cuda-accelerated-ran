@@ -122,10 +122,7 @@ expected to grow over time.
 `--tool` selects the compute-sanitizer tool (`memcheck` default; `racecheck`,
 `initcheck`, `synccheck`, or `none` for a plain run). The selected sanitizer is
 applied only when `system_level.n_site <= 3`; variants with more sites run
-plain to keep the sweep runtime bounded. RMa memcheck variants exclude
-`convolveCRNKernel` from instrumentation because its large spatial convolution
-dominates sanitizer runtime. The kernel still executes normally. Other
-scenarios and sanitizer tools retain full kernel instrumentation. Each
+plain to keep the sweep runtime bounded. Each
 variant's full output is kept in `runs/<variant>/run.log`; bulky H5 artifacts
 are deleted on pass unless `--keep-artifacts` is given.
 
@@ -137,9 +134,6 @@ are deleted on pass unless `--keep-artifacts` is given.
 - Variants with `system_level.n_site > 3` automatically run without
   compute-sanitizer because instrumentation makes the larger configurations
   prohibitively slow.
-- RMa variants run `convolveCRNKernel` without memcheck instrumentation. A
-  focused GH200 measurement reduced the RMa seed-0 case from approximately
-  20m46s to 6m35s while retaining memcheck coverage for every other kernel.
 
 - ISAC phase-2 spread analysis fails closed when `calibrationPaths` is absent;
   regenerate older H5 files before comparing target/background baselines.

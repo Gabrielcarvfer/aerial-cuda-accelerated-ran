@@ -2436,52 +2436,6 @@ slsChan<Tscalar, Tcomplex>::~slsChan()
         }
         if (m_d_antPanelConfigs) cudaFree(m_d_antPanelConfigs);
         if (m_d_activeLinkParams) cudaFree(m_d_activeLinkParams);
-        // Clean up CRN arrays
-        if (m_d_crnLos) {
-            if (m_crnGridsAllocated) {
-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnLosLsp;
-                std::vector<float*> losGrids(nGrids);
-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
-                    losGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnLos),
-                    nGrids * sizeof(float*)));
-                for (float* grid : losGrids) {
-                    if (grid) {
-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
-                    }
-                }
-            }
-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnLos)));
-        }
-        if (m_d_crnNlos) {
-            if (m_crnGridsAllocated) {
-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnNlosLsp;
-                std::vector<float*> nlosGrids(nGrids);
-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
-                    nlosGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnNlos),
-                    nGrids * sizeof(float*)));
-                for (float* grid : nlosGrids) {
-                    if (grid) {
-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
-                    }
-                }
-            }
-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnNlos)));
-        }
-        if (m_d_crnO2i) {
-            if (m_crnGridsAllocated) {
-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnO2iLsp;
-                std::vector<float*> o2iGrids(nGrids);
-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
-                    o2iGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnO2i),
-                    nGrids * sizeof(float*)));
-                for (float* grid : o2iGrids) {
-                    if (grid) {
-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
-                    }
-                }
-            }
-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnO2i)));
-        }
         if (m_d_corrDistLos) {
             CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_corrDistLos)));
         }
@@ -2542,9 +2496,6 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
         m_d_linkSiteXy = nullptr;
         m_d_antPanelConfigs = nullptr;
         m_d_activeLinkParams = nullptr;
-        m_d_crnLos = nullptr;
-        m_d_crnNlos = nullptr;
-        m_d_crnO2i = nullptr;
         m_d_curandStates = nullptr;
         m_d_stParams = nullptr;
         m_d_spstParams = nullptr;
@@ -2579,31 +2530,10 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
     m_d_corrDistNlos = nullptr;
     m_d_corrDistO2i = nullptr;
     
-    // Initialize CRN allocated size tracker
-    const uint16_t nSite = m_topology.nSite;
-    m_crnAllocatedNSite = nSite;
-    m_crnGridsAllocated = false;  // Individual grids will be allocated on first generateCRNGPU() call
     const uint8_t includeDeltaTau = m_sysConfig->enable_propagation_delay != 0 ? 1 : 0;
     m_nCrnLosLsp = 7 + includeDeltaTau;
     m_nCrnNlosLsp = 6 + includeDeltaTau;
     m_nCrnO2iLsp = 6 + includeDeltaTau;
-    
-    // Calculate CRN grid size based on spatial bounds (similar to CPU code)
-    m_crnGridSize = (uint32_t)((m_maxX - m_minX + 1.0f) * (m_maxY - m_minY + 1.0f));
-    
-    // Allocate GPU memory for CRN pointer arrays with proper nSite multiplier
-    CUdeviceptr crnLosAllocation{};
-    CUdeviceptr crnNlosAllocation{};
-    CUdeviceptr crnO2iAllocation{};
-    CHECK_CURESULT(cuMemAlloc(&crnLosAllocation, nSite * m_nCrnLosLsp * sizeof(float*)));
-    CHECK_CURESULT(cuMemAlloc(&crnNlosAllocation, nSite * m_nCrnNlosLsp * sizeof(float*)));
-    CHECK_CURESULT(cuMemAlloc(&crnO2iAllocation, nSite * m_nCrnO2iLsp * sizeof(float*)));
-    m_d_crnLos = reinterpret_cast<float**>(crnLosAllocation);
-    m_d_crnNlos = reinterpret_cast<float**>(crnNlosAllocation);
-    m_d_crnO2i = reinterpret_cast<float**>(crnO2iAllocation);
-    
-    // Initialize CRN seed
-    m_crnSeed = m_randSeed;  // Fixed seed for reproducible results
     
     // Allocate GPU memory for correlation distances
     CUdeviceptr corrDistLosAllocation{};

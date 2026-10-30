@@ -20,9 +20,7 @@
 # Expands test/sweep_params.yaml into one-parameter-at-a-time variants of
 # the UMa 6 GHz baseline config and runs sls_chan_ex on each under
 # compute-sanitizer (memcheck by default). PASS means every variant runs to
-# completion with zero sanitizer errors. RMa memcheck variants leave the
-# prohibitively expensive convolveCRNKernel uninstrumented, but the kernel still
-# executes normally. No calibration/reference comparison is performed here —
+# completion with zero sanitizer errors. No calibration/reference comparison is performed here —
 # see run_cicd_calibration.sh for that.
 
 set -euo pipefail
@@ -195,11 +193,6 @@ while IFS=$'\t' read -r name config desc; do
         echo "ERROR: invalid or missing system_level.n_site in $config"
         exit 1
     }
-    scenario=$(awk '$1 == "scenario:" { print $2; exit }' "$config")
-    [ -n "$scenario" ] || {
-        echo "ERROR: missing system_level.scenario in $config"
-        exit 1
-    }
 
     # CPU-only variants never make an instrumentable CUDA call, which
     # compute-sanitizer treats as an error. Large site-count variants are too
@@ -216,13 +209,8 @@ while IFS=$'\t' read -r name config desc; do
     fi
 
     cmd=("$SLS_CHAN_EX" "$config" -d "sweep_$name")
-    excluded_kernel=""
     if [ "$variant_tool" != "none" ]; then
         sanitizer_args=(--tool "$variant_tool" --error-exitcode 99)
-        if [ "$variant_tool" = "memcheck" ] && [ "$scenario" = "RMa" ]; then
-            excluded_kernel="convolveCRNKernel"
-            sanitizer_args+=(--kernel-name-exclude "kns=$excluded_kernel")
-        fi
         cmd=(compute-sanitizer "${sanitizer_args[@]}" "${cmd[@]}")
     fi
 
@@ -230,8 +218,6 @@ while IFS=$'\t' read -r name config desc; do
     echo ">>> [$name] $desc"
     if [ -n "$tool_reason" ]; then
         echo "    tool: none ($tool_reason)"
-    elif [ -n "$excluded_kernel" ]; then
-        echo "    tool: $variant_tool ($excluded_kernel executes without instrumentation)"
     else
         echo "    tool: $variant_tool"
     fi

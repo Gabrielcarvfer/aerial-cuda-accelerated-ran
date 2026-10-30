@@ -925,8 +925,25 @@ private:
 
     /**
      * @brief Generate Common Random Numbers (CRN) for correlated LSP generation
+     *
+     * Draws the key of the CRN fields of a new drop and selects the correlation
+     * distances of the scenario; the fields are sampled at the terminal
+     * positions by sampleCrn (sls_chan_crn_field.cuh).
      */
     void generateCRN();
+
+    /**
+     * @brief Sample the CRN field of one site, condition class and LSP at a terminal
+     *
+     * @param siteIdx Site index
+     * @param cls Condition class (CRN_CLASS_LOS, CRN_CLASS_NLOS or CRN_CLASS_O2I)
+     * @param lsp LSP index within the class
+     * @param x Terminal position x in meters
+     * @param y Terminal position y in meters
+     * @param z Terminal height in meters (selects the floor of indoor terminals)
+     * @return Standard-normal sample
+     */
+    float sampleCrn(uint32_t siteIdx, uint32_t cls, uint32_t lsp, float x, float y, float z) const;
 
     /**
      * @brief Generate Channel Impulse Response (CIR)
@@ -1205,9 +1222,11 @@ private:
     float m_minX;
     float m_maxY;
     float m_minY;
-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnLos;  // [site][LSP][x][y]: SF, K, DS, ASD, ASA, ZSD, ZSA per site
-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnNlos;  // [site][LSP][x][y]: SF, DS, ASD, ASA, ZSD, ZSA per site
-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnO2i;  // [site][LSP][x][y]: SF, DS, ASD, ASA, ZSD, ZSA per site
+    // CRN fields of the current drop (sls_chan_crn_field.cuh); LSP order per class:
+    // LOS SF, K, DS, ASD, ASA, ZSD, ZSA; NLOS and O2I SF, DS, ASD, ASA, ZSD, ZSA; then DT
+    uint64_t m_crnBaseKey{};      // Key of the CRN fields of the current drop
+    uint32_t m_crnGeneration{};   // Number of drops drawn so far
+    float m_crnCorrDist[3][8]{};  // Correlation distances [class][LSP] in meters
 
     cmnLinkParams_t m_cmnLinkParams;
     std::vector<linkParams_t> m_linkParams;  // Link-specific parameters
@@ -1259,17 +1278,10 @@ private:
     CUfunction m_generateCfrRunMode4Function{nullptr};
     int m_cirSharedBudget{48 * 1024};
     
-    // Common Random Number (CRN) arrays for correlated LSP generation
-    float** m_d_crnLos{};   // CRN for LOS scenarios [nSite * m_nCrnLosLsp]
-    float** m_d_crnNlos{};  // CRN for NLOS scenarios [nSite * m_nCrnNlosLsp]
-    float** m_d_crnO2i{};   // CRN for O2I scenarios [nSite * m_nCrnO2iLsp]
+    // Number of CRN fields per condition class
     uint8_t m_nCrnLosLsp{7};   // SF, K, DS, ASD, ASA, ZSD, ZSA, and optional DT
     uint8_t m_nCrnNlosLsp{6};  // SF, DS, ASD, ASA, ZSD, ZSA, and optional DT
     uint8_t m_nCrnO2iLsp{6};   // SF, DS, ASD, ASA, ZSD, ZSA, and optional DT
-    uint32_t m_crnSeed{};   // Seed for CRN generation
-    uint32_t m_crnGridSize{}; // Grid size for CRN (calculated from spatial bounds)
-    uint16_t m_crnAllocatedNSite{}; // Number of sites for which CRN was allocated (to detect size changes)
-    bool m_crnGridsAllocated{}; // Track if individual CRN grids have been allocated
     
     // GPU correlation distance arrays (allocated on GPU)
     float* m_d_corrDistLos{};   // Correlation distances for LOS LSPs
