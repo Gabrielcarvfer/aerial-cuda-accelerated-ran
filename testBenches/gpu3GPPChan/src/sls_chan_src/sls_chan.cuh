@@ -459,8 +459,22 @@ public:
                 return false;
             }
         }
+        // Under Procedure A only the links whose override changed are redrawn; the
+        // others keep their evolved state. A pending full regeneration stays full.
+        const bool fullPending = m_updateAllLSPs && m_regenMask.empty();
+        if (!fullPending && m_losOverride.size() == nLinks) {
+            if (m_regenMask.size() != nLinks) {
+                m_regenMask.assign(nLinks, 0);
+            }
+            for (size_t i = 0; i < nLinks; ++i) {
+                m_regenMask[i] |= (m_losOverride[i] != losInd[i]) ? 1 : 0;
+            }
+        } else {
+            m_regenMask.clear();
+        }
         m_losOverride.assign(losInd, losInd + nLinks);
         m_losOverrideDirty = true;
+        // LOS conditions the LSPs and cluster params: arm a regeneration
         m_updateLosState = true;
         m_updateAllLSPs = true;
         m_updatePLAndPenetrationLoss = true;
@@ -481,6 +495,7 @@ public:
                 m_linkSiteXy.clear();
                 m_linkSiteXyDirty = false;
                 m_updateAllLSPs = true;
+                m_regenMask.clear();  // a full regeneration covers every link
                 m_updatePLAndPenetrationLoss = true;
             }
             return true;
@@ -499,6 +514,7 @@ public:
         m_linkSiteXy.assign(siteXy, siteXy + 2 * nLinks);
         m_linkSiteXyDirty = true;
         m_updateAllLSPs = true;
+        m_regenMask.clear();  // a full regeneration covers every link
         m_updatePLAndPenetrationLoss = true;
         return true;
     }
@@ -514,6 +530,7 @@ public:
         if (hadOverride) {
             m_updateLosState = true;
             m_updateAllLSPs = true;
+            m_regenMask.clear();  // a full regeneration covers every link
             m_updatePLAndPenetrationLoss = true;
         }
     }
@@ -1274,6 +1291,7 @@ private:
 
     // Per-link LOS override; the device copy is allocated lazily outside kernels.
     std::vector<uint8_t> m_losOverride;
+    std::vector<uint8_t> m_regenMask; ///< per link: 1 = redraw at the armed regeneration; empty = all links
     uint8_t* m_d_losOverride{};
     size_t m_losOverrideCapacity{};
     bool m_losOverrideDirty{};

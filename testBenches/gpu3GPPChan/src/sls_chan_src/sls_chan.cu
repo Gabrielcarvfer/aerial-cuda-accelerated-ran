@@ -552,9 +552,34 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
     }
 
     // Regenerate large scale parameters if not in continuous fading mode or location changed
-    if (needLinkUpdate) {
-        m_updatePLAndPenetrationLoss = m_sysConfig->enable_per_tti_lsp >= 1;
-        m_updateAllLSPs = m_sysConfig->enable_per_tti_lsp == 2;
+    // A regeneration armed by setLosOverride() or reset() must survive the per-run
+    // flags, or the LSPs and clusters keep the LOS state they were drawn with
+    const bool armedRegen = m_updateAllLSPs;
+    // Under Procedure A a masked regeneration redraws only the links whose LOS override
+    // changed: move the geometry of every link first, keep a copy, regenerate, then put
+    // the unchanged links back
+    const bool maskedRegen = armedRegen && m_sysConfig && m_sysConfig->enable_procedure_a &&
+                             !m_regenMask.empty() && m_simConfig->cpu_only_mode == 0;
+    std::vector<LinkParams> keptLinks;
+    std::vector<ClusterParams> keptClusters;
+    if (maskedRegen) {
+        m_updatePLAndPenetrationLoss = false;
+        m_updateAllLSPs = false;
+        const bool losState = m_updateLosState;
+        m_updateLosState = false;
+        calLinkParamGPU();
+        CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
+                                        m_clusterParams.size() * sizeof(ClusterParams),
+                                        cudaMemcpyDeviceToHost, m_strm));
+        CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
+        keptLinks = m_linkParams;
+        keptClusters = m_clusterParams;
+        m_updateLosState = losState;
+    }
+    if (needLinkUpdate || armedRegen) {
+        m_updatePLAndPenetrationLoss =
+            armedRegen || m_updatePLAndPenetrationLoss || m_sysConfig->enable_per_tti_lsp >= 1;
+        m_updateAllLSPs = armedRegen || m_sysConfig->enable_per_tti_lsp == 2;
         if (m_simConfig->cpu_only_mode == 1) {
             calLinkParam();
         } else {
@@ -569,6 +594,25 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
         } else {
             calClusterRayGPU();
         }
+    }
+
+    if (maskedRegen) {
+        CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
+        for (size_t i = 0; i < m_regenMask.size(); ++i) {
+            if (!m_regenMask[i]) {
+                m_linkParams[i] = keptLinks[i];
+                m_clusterParams[i] = keptClusters[i];
+            }
+        }
+        CHECK_CUDAERROR(cudaMemcpyAsync(m_d_linkParams, m_linkParams.data(),
+                                        m_linkParams.size() * sizeof(LinkParams),
+                                        cudaMemcpyHostToDevice, m_strm));
+        CHECK_CUDAERROR(cudaMemcpyAsync(m_d_clusterParams, m_clusterParams.data(),
+                                        m_clusterParams.size() * sizeof(ClusterParams),
+                                        cudaMemcpyHostToDevice, m_strm));
+    }
+    if (armedRegen) {
+        m_regenMask.clear();
     }
 
     // reset update flags
@@ -773,6 +817,7 @@ void slsChan<Tscalar, Tcomplex>::reset()
     m_updatePLAndPenetrationLoss = true;
     m_updateAllLSPs = true;
     m_updateLosState = true;  // Reset LOS state so it will be regenerated
+    m_regenMask.clear();      // a reset redraws every link
     // those flags will be reset in run()
 }
 
