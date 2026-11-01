@@ -21,6 +21,7 @@
 #include <curand_kernel.h>
 #include <curand.h>
 #include <cassert>
+#include <stdexcept>
 #include <cstdint>
 #include <hdf5.h>
 #include <limits>
@@ -249,6 +250,7 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
     // Use previous refTime to compute mobility delta_t.
     // This prevents integrating mobility from time 0 on every run().
     float mobilityRefTime = refTime;
+    const bool hadPrevRefTime = m_hasPrevRefTime;
     if (m_hasPrevRefTime) {
         mobilityRefTime = m_prevRefTime;
         // Guard against non-monotonic time to avoid negative delta_t in mobility helpers.
@@ -276,7 +278,11 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
         // point inherits that first condition (observed: 100% LOS across a REM map).
         // Scoped to the teleport path only: the continuous-mobility branch below must
         // keep its spatially-consistent LOS state rather than redraw it each TTI.
-        m_updateLosState = true;
+        // Under Procedure A, utNewLoc is the UT's trajectory instead: the LOS state stays
+        // with the drop.
+        if (!(m_sysConfig && m_sysConfig->enable_procedure_a)) {
+            m_updateLosState = true;
+        }
     }
 
     // Update UT velocities if provided
@@ -535,6 +541,14 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
     // Synchronize stream for all processing (GPU mode only)
     if (m_simConfig->cpu_only_mode == 0) {
         CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
+    }
+
+    // Procedure A moves the drop's clusters before the link geometry moves to refTime
+    if (m_sysConfig && m_sysConfig->enable_procedure_a && hadPrevRefTime) {
+        if (m_sysConfig->enable_per_tti_lsp != 0 || m_simConfig->cpu_only_mode != 0) {
+            throw std::runtime_error("enable_procedure_a requires enable_per_tti_lsp = 0 and GPU mode");
+        }
+        procedureAUpdateGPU(refTime, refTime - mobilityRefTime);
     }
 
     // Regenerate large scale parameters if not in continuous fading mode or location changed

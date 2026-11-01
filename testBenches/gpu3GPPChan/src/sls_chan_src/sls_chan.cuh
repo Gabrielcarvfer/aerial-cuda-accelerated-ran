@@ -246,6 +246,16 @@ struct ClusterParams {
     float phi_n_m_AoD[MAX_CLUSTERS * MAX_RAYS];
     float theta_n_m_ZOD[MAX_CLUSTERS * MAX_RAYS];
     float theta_n_m_ZOA[MAX_CLUSTERS * MAX_RAYS];
+
+    // Procedure A state (enable_procedure_a). The Doppler phase of eq 7.5-25 is integrated
+    // across updates so that drifting ray angles do not make it jump; at the drop it is zero
+    // with phaseRefTime = 0, which reproduces the plain 2*pi*(r.v)*t/lambda term.
+    float dopplerPhase[MAX_CLUSTERS * MAX_RAYS];  // accumulated ray Doppler phase [rad]
+    float losDopplerPhase;  // accumulated LOS ray Doppler phase [rad]
+    float phaseRefTime;  // time the accumulated phases refer to [s]
+    float losPhaseD3d;  // d3d of the eq 7.5-29 LOS phase; the drop's distance under Procedure A
+    int8_t xnSign[MAX_CLUSTERS];  // NLOS velocity rotation signs X_n of 7.6.3.2; 0 = not drawn
+    float absDelayRef;  // absolute delay [s] of the zero-delay cluster under Procedure A; < 0 = not set
 };
 
 // Active link parameters
@@ -1114,6 +1124,13 @@ private:
      * driver handles and precomputed launch limits.
      */
     void initializeSmallScaleGpuKernels();
+    /**
+     * Moves the drop's clusters to tNow with TR 38.901 7.6.3.2 Procedure A (GPU mode).
+     *
+     * @param tNow time of the new snapshot [s]
+     * @param dt time since the previous snapshot [s]
+     */
+    void procedureAUpdateGPU(float tNow, float dt);
     
     /**
      * @brief Generate Channel Impulse Response using GPU

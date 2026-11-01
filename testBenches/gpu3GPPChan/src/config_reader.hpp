@@ -133,6 +133,9 @@ public:
                 system_config.disable_pl_shadowing = sl["disable_pl_shadowing"].as<std::uint8_t>();
                 system_config.disable_small_scale_fading = sl["disable_small_scale_fading"].as<std::uint8_t>();
                 system_config.enable_per_tti_lsp = sl["enable_per_tti_lsp"].as<std::uint8_t>();
+                if (sl["enable_procedure_a"]) {
+                    system_config.enable_procedure_a = sl["enable_procedure_a"].as<std::uint8_t>();
+                }
                 system_config.enable_propagation_delay = sl["enable_propagation_delay"].as<uint8_t>();
                 
                 // ISAC Configuration (optional, defaults to communication-only mode)

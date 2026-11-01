@@ -706,8 +706,215 @@ __global__ void calClusterRayKernel(
         }
     }
     
+    for (uint32_t i = 0; i < ClusterParams::MAX_CLUSTERS * ClusterParams::MAX_RAYS; ++i) {
+        clusterParams[linkIdx].dopplerPhase[i] = 0.0f;
+    }
+    for (uint32_t i = 0; i < ClusterParams::MAX_CLUSTERS; ++i) {
+        clusterParams[linkIdx].xnSign[i] = 0;
+    }
+    clusterParams[linkIdx].losDopplerPhase = 0.0f;
+    clusterParams[linkIdx].phaseRefTime = 0.0f;
+    clusterParams[linkIdx].losPhaseD3d = linkParams[linkIdx].d3d;
+    clusterParams[linkIdx].absDelayRef = -1.0f;
+
     // Store updated curandState back to global memory
     curandStates[globalThreadId] = localState;
+}
+
+// Velocity rotation of TR 38.901 7.6.3.2 (7.6-10b/c) for an NLOS cluster; only the horizontal
+// components are produced, as in the ns-3 reference implementation.
+__device__ float2 procARotateVelocity(float alpha, float beta, float gamma, float eta,
+                                      float vx, float vy, int xn)
+{
+    const float sa = sinf(alpha), ca = cosf(alpha);
+    const float sb = sinf(beta), cb = cosf(beta);
+    const float sg = sinf(gamma), cg = cosf(gamma);
+    const float se = sinf(eta), ce = cosf(eta);
+    float2 r;
+    r.x = (ca * cb * cg * ce - sa * se * xn - ca * sb * sg * ce) * vx +
+          (-ca * cb * cg * se - sa * ce * xn + ca * sb * sg * se) * vy;
+    r.y = (sa * cb * cg * ce + ca * se * xn - sa * sb * sg * ce) * vx +
+          (-sa * cb * cg * se + ca * ce * xn + sa * sb * sg * se) * vy;
+    return r;
+}
+
+__device__ float procAWrapAzimuth(float deg)
+{
+    deg = fmodf(deg + 180.0f, 360.0f);
+    return (deg < 0.0f ? deg + 360.0f : deg) - 180.0f;
+}
+
+// Direction (azimuth, zenith) in radians with the zenith brought into [0, pi]: a zenith
+// mirrored across a pole moves the azimuth by pi, so the direction itself is unchanged
+__device__ void procACanonicalDirection(float az, float zen, float& azOut, float& zenOut)
+{
+    const float twoPi = 2.0f * M_PI;
+    zen = fmodf(zen, twoPi);
+    if (zen < 0.0f) zen += twoPi;
+    if (zen > M_PI) {
+        zen = twoPi - zen;
+        az += M_PI;
+    }
+    azOut = az;
+    zenOut = zen;
+}
+
+// TR 38.901 7.6.3.2 Procedure A: moves the drop's clusters from tPrev to tNow for a UT moving
+// at its (constant) velocity with static BSs. Cluster delays follow (7.6-9)-(7.6-10a), powers
+// are re-derived from the moved delays as in Step 6 keeping each cluster's shadowing term,
+// angles follow (7.6-11)-(7.6-14) and the rays keep their offsets to the moved cluster means.
+// Zeniths stay in the generator's representation, which can lie outside [0, 180] deg: the
+// updates of (7.6-11)-(7.6-14) give the same direction in either representation, whereas
+// folding a zenith without moving its azimuth by 180 deg would mirror the cluster.
+// Must run before the link geometry is moved to tNow: the accumulated Doppler phases are
+// integrated with the angles that held over [tPrev, tNow].
+__global__ void procedureAKernel(
+    const UtParam* utParams,
+    const LinkParams* linkParams,
+    const CmnLinkParams* cmnLinkParams,
+    ClusterParams* clusterParams,
+    uint32_t nUT,
+    float tNow,
+    float dt,
+    uint32_t seed)
+{
+    const uint32_t siteIdx = blockIdx.x;
+    const uint32_t ueIdx = blockIdx.y * blockDim.x + threadIdx.x;
+    if (ueIdx >= nUT) return;
+    const uint32_t linkIdx = siteIdx * nUT + ueIdx;
+
+    ClusterParams& cp = clusterParams[linkIdx];
+    const LinkParams& link = linkParams[linkIdx];
+    const float d2r = M_PI / 180.0f;
+    const float r2d = 180.0f / M_PI;
+    const float c0 = 3.0e8f;
+    const float vx = utParams[ueIdx].velocity[0];
+    const float vy = utParams[ueIdx].velocity[1];
+    const float vz = utParams[ueIdx].velocity[2];
+    const float k = 2.0f * M_PI / cmnLinkParams->lambda_0;
+    const float twoPi = 2.0f * M_PI;
+    const uint16_t nCluster = cp.nCluster;
+    const uint16_t nRay = cp.nRayPerCluster;
+
+    // Integrate the eq 7.5-25 Doppler phases over the interval with the angles that held in it
+    const float span = tNow - cp.phaseRefTime;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(nCluster) * nRay; ++i) {
+        const float th = cp.theta_n_m_ZOA[i] * d2r;
+        const float ph = cp.phi_n_m_AoA[i] * d2r;
+        const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
+        cp.dopplerPhase[i] = fmodf(cp.dopplerPhase[i] + k * rv * span, twoPi);
+    }
+    {
+        const float th = link.theta_LOS_ZOA * d2r;
+        const float ph = link.phi_LOS_AOA * d2r;
+        const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
+        cp.losDopplerPhase = fmodf(cp.losDopplerPhase + k * rv * span, twoPi);
+    }
+    cp.phaseRefTime = tNow;
+    if (dt <= 0.0f || nCluster == 0) return;
+
+    const uint8_t isO2I = (utParams[ueIdx].outdoor_ind == 0);
+    const bool los = link.losInd && !isO2I;
+    const uint8_t lspIdx = isO2I ? 2 : link.losInd;
+    // The denominators of (7.6-11)-(7.6-14) need absolute delays, in seconds. The normalized
+    // delays carry neither d3d / c nor the NLOS excess delay and are renormalized at every
+    // update, (7.6-10a), so the absolute delay of the zero-delay cluster is carried along:
+    // d3d / c (plus the NLOS excess delay) at the drop, then moved by each renormalization
+    if (cp.absDelayRef < 0.0f) {
+        cp.absDelayRef = link.d3d / c0 + (los ? 0.0f : link.delta_tau);
+    }
+    const float tauOffset = cp.absDelayRef;
+
+    // LOS delays carry the C_tau scaling of (7.5-4); the Step 6 powers use unscaled delays
+    float cTau = 1.0f;
+    if (los) {
+        const float K = link.K;
+        cTau = 0.7705f - 0.0433f * K + 0.0002f * K * K + 0.000017f * K * K * K;
+    }
+    const float r_tau = cmnLinkParams->r_tao[lspIdx];
+    const float DS = link.DS;  // ns
+
+    float newDelay[ClusterParams::MAX_CLUSTERS];
+    float minDelay = 3.0e38f;
+    float powerSum = 0.0f;
+    float newPowerSum = 0.0f;
+    for (uint16_t n = 0; n < nCluster; ++n) {
+        const float zoa = cp.theta_n_ZOA[n] * d2r;
+        const float aoa = cp.phi_n_AoA[n] * d2r;
+        const float zod = cp.theta_n_ZOD[n] * d2r;
+        const float aod = cp.phi_n_AoD[n] * d2r;
+        const float sZoa = sinf(zoa), cZoa = cosf(zoa);
+        const float sAoa = sinf(aoa), cAoa = cosf(aoa);
+        const float sZod = sinf(zod), cZod = cosf(zod);
+        const float sAod = sinf(aod), cAod = cosf(aod);
+
+        // (7.6-9): the static BS contributes no r_tx.v_tx term
+        const float rv = sZoa * cAoa * vx + sZoa * sAoa * vy;
+        newDelay[n] = cp.delays[n] - rv / c0 * dt * 1.0e9f;
+        minDelay = fminf(minDelay, newDelay[n]);
+
+        float2 vPrimeRx;
+        float2 vPrimeTx = make_float2(-vx, -vy);
+        if (los) {
+            vPrimeRx = make_float2(vx, vy);
+        } else {
+            if (cp.xnSign[n] == 0) {
+                // X_n is drawn once per cluster and reused at every update; a hash keeps the
+                // drop's random streams untouched
+                uint32_t h = seed ^ (linkIdx * 0x9E3779B1u) ^ (n * 0x85EBCA77u);
+                h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+                cp.xnSign[n] = (h & 1u) ? 1 : -1;
+            }
+            // The generator keeps cluster zeniths outside [0, 180] deg where (7.5-19) puts
+            // them; the rotation angles are defined for the canonical direction
+            float aodC, zodC, aoaC, zoaC;
+            procACanonicalDirection(aod, zod, aodC, zodC);
+            procACanonicalDirection(aoa, zoa, aoaC, zoaC);
+            vPrimeRx = procARotateVelocity(M_PI + aodC, M_PI / 2 - zodC, M_PI / 2 - zoaC, -aoaC,
+                                           vx, vy, cp.xnSign[n]);
+        }
+
+        const float tauAbs = cp.delays[n] * 1.0e-9f + tauOffset;
+        const float dAod = r2d * (-sAod * vPrimeRx.x + cAod * vPrimeRx.y) / (c0 * tauAbs * sZod) * dt;
+        // Projections on the spherical unit vectors phi_hat = (-sin phi, cos phi, 0) and
+        // theta_hat = (cos theta cos phi, cos theta sin phi, -sin theta); the static BS and the
+        // horizontal UT velocity leave out the z terms
+        const float dZod = r2d * (cZod * cAod * vPrimeRx.x + cZod * sAod * vPrimeRx.y) / (c0 * tauAbs) * dt;
+        const float dAoa = r2d * (-sAoa * vPrimeTx.x + cAoa * vPrimeTx.y) / (c0 * tauAbs * sZoa) * dt;
+        const float dZoa = r2d * (cZoa * cAoa * vPrimeTx.x + cZoa * sAoa * vPrimeTx.y) / (c0 * tauAbs) * dt;
+
+        cp.phi_n_AoD[n] = procAWrapAzimuth(cp.phi_n_AoD[n] + dAod);
+        cp.theta_n_ZOD[n] += dZod;
+        cp.phi_n_AoA[n] = procAWrapAzimuth(cp.phi_n_AoA[n] + dAoa);
+        cp.theta_n_ZOA[n] += dZoa;
+        for (uint16_t m = 0; m < nRay; ++m) {
+            const uint32_t i = n * nRay + m;
+            cp.phi_n_m_AoD[i] = procAWrapAzimuth(cp.phi_n_m_AoD[i] + dAod);
+            cp.theta_n_m_ZOD[i] += dZod;
+            cp.phi_n_m_AoA[i] = procAWrapAzimuth(cp.phi_n_m_AoA[i] + dAoa);
+            cp.theta_n_m_ZOA[i] += dZoa;
+        }
+    }
+
+    // (7.6-10a) renormalization, then Step 6 with each cluster's shadowing term kept: only the
+    // exponential delay factor of (7.5-5) changes
+    cp.absDelayRef += minDelay * 1.0e-9f;
+    for (uint16_t n = 0; n < nCluster; ++n) {
+        newDelay[n] -= minDelay;
+        powerSum += cp.powers[n];
+        if (DS > 0.0f) {
+            const float dTau = (newDelay[n] - cp.delays[n]) * cTau;
+            cp.powers[n] *= expf(-dTau * (r_tau - 1.0f) / (r_tau * DS));
+        }
+        newPowerSum += cp.powers[n];
+        cp.delays[n] = newDelay[n];
+    }
+    if (newPowerSum > 0.0f) {
+        const float scale = powerSum / newPowerSum;
+        for (uint16_t n = 0; n < nCluster; ++n) {
+            cp.powers[n] *= scale;
+        }
+    }
 }
 
 // GPU kernel to generate CIR
@@ -1044,7 +1251,8 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
                         * (sin_zoa_gcs * cosf(phi_gcs_rad) * utVelocityPolar[0]
                          + sin_zoa_gcs * sinf(phi_gcs_rad) * utVelocityPolar[1]
                          + cosf(theta_gcs_rad)             * utVelocityPolar[2])
-                        / cmnLinkParams->lambda_0 * snapshotTime;
+                        / cmnLinkParams->lambda_0 * (snapshotTime - clusterParams[lspReadIdx].phaseRefTime)
+                        + clusterParams[lspReadIdx].dopplerPhase[rayBase + r];
                     t6Tab[r * 2] = cosf(doppler_phase);
                     t6Tab[r * 2 + 1] = sinf(doppler_phase);
                 }
@@ -1180,7 +1388,12 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
                      theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los);
             float theta_LOS_ZOA_gcs = linkParams[lspReadIdx].theta_LOS_ZOA;
             float phi_LOS_AOA_gcs = linkParams[lspReadIdx].phi_LOS_AOA;
-            float d_3d = linkParams[lspReadIdx].d3d;
+            // Under Procedure A the Doppler term carries the LOS phase change of the moving
+            // UT, so the eq 7.5-29 distance phase stays at the drop's distance
+            const float d_3d = sysConfig->enable_procedure_a ? clusterParams[lspReadIdx].losPhaseD3d
+                                                             : linkParams[lspReadIdx].d3d;
+            const float losAcc = clusterParams[lspReadIdx].losDopplerPhase;
+            const Tcomplex losRot = make_cuComplex(cosf(losAcc), sinf(losAcc));
 
             const uint16_t sparse0 = denseToSparse[0];
             for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
@@ -1188,8 +1401,11 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
                     utAntPanelConfig, utAntIdx, theta_LOS_ZOA, phi_LOS_AOA, psi_rx_los,
                     cellAntPanelConfig, bsAntIdx, theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los,
                     theta_LOS_ZOA_gcs, phi_LOS_AOA_gcs,
-                    snapshotTime, utVelocityPolar, cmnLinkParams->lambda_0, d_3d
+                    snapshotTime - clusterParams[lspReadIdx].phaseRefTime,
+                    utVelocityPolar,
+                    cmnLinkParams->lambda_0, d_3d
                 );
+                H_LOS = cuCmulf(H_LOS, losRot);
                 Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparse0];
                 dst = make_cuComplex(los_scale * H_LOS.x + dst.x, los_scale * H_LOS.y + dst.y);
             }
@@ -1225,6 +1441,20 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
 }
 
 // Host function to launch the GPU kernels
+template <typename Tscalar, typename Tcomplex>
+void slsChan<Tscalar, Tcomplex>::procedureAUpdateGPU(float tNow, float dt)
+{
+    const uint32_t threadsPerBlock = std::min(256u, m_topology.nUT);
+    const uint32_t numBlocks = (m_topology.nUT + threadsPerBlock - 1) / threadsPerBlock;
+    procedureAKernel<<<dim3(m_topology.nSite, numBlocks), dim3(threadsPerBlock), 0, m_strm>>>(
+        m_d_utParams, m_d_linkParams, m_d_cmnLinkParams, m_d_clusterParams, m_topology.nUT, tNow,
+        dt, m_randSeed);
+    CHECK_CUDAERROR(cudaGetLastError());
+    CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
+                                    m_clusterParams.size() * sizeof(ClusterParams),
+                                    cudaMemcpyDeviceToHost, m_strm));
+}
+
 template <typename Tscalar, typename Tcomplex>
 void slsChan<Tscalar, Tcomplex>::calClusterRayGPU()
 {
