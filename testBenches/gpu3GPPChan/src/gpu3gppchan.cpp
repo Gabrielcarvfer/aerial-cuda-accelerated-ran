@@ -658,6 +658,14 @@ setStatisChanModelLosOverride(StatisChanModelFloat* model,
     return model != nullptr && model->setLosOverride(losInd, nLinks);
 }
 
+bool
+setStatisChanModelLinkSiteLocations(StatisChanModelFloat* model,
+                                    const float* siteXy,
+                                    size_t nLinks)
+{
+    return model != nullptr && model->setLinkSiteLocations(siteXy, nLinks);
+}
+
 const LinkParams*
 getStatisChanModelLinkParamsHost(const StatisChanModelFloat* model) noexcept
 {

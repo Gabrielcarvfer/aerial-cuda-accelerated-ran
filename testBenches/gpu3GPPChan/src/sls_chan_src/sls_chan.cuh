@@ -457,6 +457,42 @@ public:
         return true;
     }
 
+    /**
+     * Override the site position (x, y) per site-UT link for the geometry of
+     * the next regeneration: under wraparound a terminal sees one of the
+     * site's wrapped copies, which differs from link to link. Two floats per
+     * link, in link order (site-major). A null pointer with zero links clears
+     * the override. Positions equal to the current ones leave the realization
+     * untouched.
+     */
+    [[nodiscard]] bool setLinkSiteLocations(const float* siteXy, size_t nLinks) {
+        if (siteXy == nullptr && nLinks == 0) {
+            if (!m_linkSiteXy.empty()) {
+                m_linkSiteXy.clear();
+                m_linkSiteXyDirty = false;
+                m_updateAllLSPs = true;
+                m_updatePLAndPenetrationLoss = true;
+            }
+            return true;
+        }
+        if (siteXy == nullptr || nLinks != m_linkParams.size()) {
+            std::fprintf(stderr,
+                         "setLinkSiteLocations: nLinks=%zu does not match nSite*nUT=%zu -- "
+                         "override ignored\n",
+                         nLinks, m_linkParams.size());
+            return false;
+        }
+        if (m_linkSiteXy.size() == 2 * nLinks &&
+            std::equal(siteXy, siteXy + 2 * nLinks, m_linkSiteXy.begin())) {
+            return true;
+        }
+        m_linkSiteXy.assign(siteXy, siteXy + 2 * nLinks);
+        m_linkSiteXyDirty = true;
+        m_updateAllLSPs = true;
+        m_updatePLAndPenetrationLoss = true;
+        return true;
+    }
+
     /** Remove a previously configured LOS override. */
     void clearLosOverride() {
         const bool hadOverride = !m_losOverride.empty();
@@ -1205,6 +1241,12 @@ private:
     uint8_t* m_d_losOverride{};
     size_t m_losOverrideCapacity{};
     bool m_losOverrideDirty{};
+
+    // Per-link site position (x, y) for wraparound; empty when unused.
+    std::vector<float> m_linkSiteXy;
+    float* m_d_linkSiteXy{};
+    size_t m_linkSiteXyCapacity{};
+    bool m_linkSiteXyDirty{};
 
     // Additional pointers for small-scale functions
     AntPanelConfig* m_d_antPanelConfigs;

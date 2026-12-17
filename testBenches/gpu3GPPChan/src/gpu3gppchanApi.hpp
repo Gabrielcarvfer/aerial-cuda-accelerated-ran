@@ -184,6 +184,17 @@ public:
     [[nodiscard]] bool setLosOverride(const uint8_t* losInd, size_t nLinks) {
         return m_sls_chan && m_sls_chan->setLosOverride(losInd, nLinks);
     }
+    /**
+     * Override the site position (x, y) per site-UT link (wraparound).
+     *
+     * @param[in] siteXy Two floats per link, site-major. A null pointer with
+     *     zero links clears the override.
+     * @param[in] nLinks Number of links.
+     * @return `true` when accepted or cleared; otherwise `false`.
+     */
+    [[nodiscard]] bool setLinkSiteLocations(const float* siteXy, size_t nLinks) {
+        return m_sls_chan && m_sls_chan->setLinkSiteLocations(siteXy, nLinks);
+    }
     /** @brief CFR on PRBG for cellIdx (nullptr if run_mode does not include PRBG) */
     [[nodiscard]] Tcomplex* getFreqChanPrbg(uint32_t cellIdx = 0) {
         return m_sls_chan ? m_sls_chan->getFreqChanPrbg(cellIdx) : nullptr;
@@ -316,6 +327,18 @@ void destroyStatisChanModelFloat(StatisChanModelFloat* model) noexcept;
  */
 [[nodiscard]] bool setStatisChanModelLosOverride(
     StatisChanModelFloat* model, const uint8_t* losInd, size_t nLinks);
+
+/**
+ * Override the site position (x, y) per site-UT link, for a wraparound layout.
+ *
+ * @param[in,out] model Channel-model instance.
+ * @param[in] siteXy Two floats per link, site-major. A null pointer with zero
+ *     links clears the override.
+ * @param[in] nLinks Number of links.
+ * @return `true` when accepted or cleared; otherwise `false`.
+ */
+[[nodiscard]] bool setStatisChanModelLinkSiteLocations(
+    StatisChanModelFloat* model, const float* siteXy, size_t nLinks);
 
 /**
  * Return host-side per-link large-scale parameters.

@@ -2430,6 +2430,10 @@ slsChan<Tscalar, Tcomplex>::~slsChan()
             CHECK_CURESULT_NOEXCEPT(cuMemFree(
                 reinterpret_cast<CUdeviceptr>(m_d_losOverride)));
         }
+        if (m_d_linkSiteXy) {
+            CHECK_CURESULT_NOEXCEPT(cuMemFree(
+                reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy)));
+        }
         if (m_d_antPanelConfigs) cudaFree(m_d_antPanelConfigs);
         if (m_d_activeLinkParams) cudaFree(m_d_activeLinkParams);
         // Clean up CRN arrays
@@ -2535,6 +2539,7 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
         m_d_linkParams = nullptr;
         m_d_clusterParams = nullptr;
         m_d_losOverride = nullptr;
+        m_d_linkSiteXy = nullptr;
         m_d_antPanelConfigs = nullptr;
         m_d_activeLinkParams = nullptr;
         m_d_crnLos = nullptr;

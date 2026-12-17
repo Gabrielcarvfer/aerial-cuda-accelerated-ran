@@ -83,7 +83,8 @@ __global__ void calLinkParamKernel(
     bool updateAllLSPs,
     bool updateLosState,
     curandState* curandStates,
-    const uint8_t* losOverride
+    const uint8_t* losOverride,
+    const float* linkSiteXy
 )
 {
     // Calculate thread index for site-UT pairs (co-sited sectors share link parameters)
@@ -93,9 +94,17 @@ __global__ void calLinkParamKernel(
 
     if (ueIdx >= nUT) return;
 
+    // The site's first sector (sector 0) stands for the co-sited link; under
+    // wraparound at the wrapped copy this terminal sees.
+    CellParam site = cellParams[siteIdx * nSectorPerSite];
+    if (linkSiteXy != nullptr) {
+        site.loc.x = linkSiteXy[2 * linkIdx];
+        site.loc.y = linkSiteXy[2 * linkIdx + 1];
+    }
+
     // Calculate distances using the site's first sector (sector 0) for co-sited calculation
     float d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out;
-    calDistGPU(cellParams[siteIdx * nSectorPerSite], utParams[ueIdx], 
+    calDistGPU(site, utParams[ueIdx], 
                d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out);
 
     // Store distances in link parameters
@@ -108,7 +117,7 @@ __global__ void calLinkParamKernel(
 
     // Calculate LOS angles
     float phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa;
-    calLosAngleGPU(cellParams[siteIdx * nSectorPerSite], utParams[ueIdx], d_3d,
+    calLosAngleGPU(site, utParams[ueIdx], d_3d,
                    phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa);
 
     // Store LOS angles in link parameters
@@ -145,7 +154,7 @@ __global__ void calLinkParamKernel(
     // Calculate path loss (always needed for mode 1 and 2)
     // For aerial UEs, use 3GPP TR 36.777 Table B-2 path loss models
     if (updatePLAndPenetrationLoss || updateAllLSPs) {
-        float pl = calPLGPU(cellParams[siteIdx * nSectorPerSite], utParams[ueIdx], sysConfig->scenario,
+        float pl = calPLGPU(site, utParams[ueIdx], sysConfig->scenario,
                             simConfig->center_freq_hz / 1e9, linkParams[linkIdx].losInd,
                             sysConfig->optional_pl_ind != 0, &localState,
                             &linkParams[linkIdx].h_e, is_aerial);
@@ -1199,13 +1208,44 @@ void slsChan<Tscalar, Tcomplex>::calLinkParamGPU()
     const uint8_t* deviceLosOverride =
         m_losOverride.empty() ? nullptr : m_d_losOverride;
 
+    // Per-link site positions (wraparound): same lifecycle as the LOS override.
+    if (!m_linkSiteXy.empty() && m_linkSiteXy.size() != 2 * m_linkParams.size()) {
+        std::fprintf(stderr,
+                     "link site positions have %zu entries but the active link list has %zu; "
+                     "disabling them\n",
+                     m_linkSiteXy.size() / 2, m_linkParams.size());
+        m_linkSiteXy.clear();
+        m_linkSiteXyDirty = false;
+    }
+    if (m_linkSiteXyDirty) {
+        if (!m_linkSiteXy.empty()) {
+            if (m_d_linkSiteXy == nullptr || m_linkSiteXyCapacity != m_linkParams.size()) {
+                if (m_d_linkSiteXy != nullptr) {
+                    CHECK_CURESULT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy)));
+                    m_d_linkSiteXy = nullptr;
+                    m_linkSiteXyCapacity = 0;
+                }
+                CUdeviceptr allocation{};
+                CHECK_CURESULT(cuMemAlloc(&allocation, m_linkSiteXy.size() * sizeof(float)));
+                m_d_linkSiteXy = reinterpret_cast<float*>(allocation);
+                m_linkSiteXyCapacity = m_linkParams.size();
+            }
+            CHECK_CURESULT(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy),
+                                             m_linkSiteXy.data(),
+                                             m_linkSiteXy.size() * sizeof(float),
+                                             m_strm));
+        }
+        m_linkSiteXyDirty = false;
+    }
+    const float* deviceLinkSiteXy = m_linkSiteXy.empty() ? nullptr : m_d_linkSiteXy;
+
     void* kernelArgs[] = {
         &m_d_cellParams, &m_d_utParams, &m_d_sysConfig, &m_d_simConfig,
         &m_d_cmnLinkParams, &m_d_crnLos, &m_d_crnNlos, &m_d_crnO2i,
         &m_maxX, &m_minX, &m_maxY, &m_minY,
         &m_topology.nSite, &m_topology.nUT, &nSectorPerSite,
         &m_d_linkParams, &m_updatePLAndPenetrationLoss, &m_updateAllLSPs,
-        &m_updateLosState, &m_d_curandStates, &deviceLosOverride};
+        &m_updateLosState, &m_d_curandStates, &deviceLosOverride, &deviceLinkSiteXy};
     CHECK_CURESULT(cuLaunchKernel(
         m_calLinkParamFunction,
         gridDim.x, gridDim.y, gridDim.z,

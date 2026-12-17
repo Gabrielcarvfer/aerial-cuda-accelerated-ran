@@ -1397,9 +1397,17 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
         for(uint16_t ueIdx = 0; ueIdx < m_topology.nUT; ueIdx++) {
             uint32_t linkIdx = siteIdx * m_topology.nUT + ueIdx;
             
+            // The site's first sector stands for the co-sited link; under
+            // wraparound at the wrapped copy this terminal sees.
+            CellParam site = m_topology.cellParams[siteIdx * m_topology.n_sector_per_site];
+            if (m_linkSiteXy.size() == 2 * m_linkParams.size()) {
+                site.loc.x = m_linkSiteXy[2 * linkIdx];
+                site.loc.y = m_linkSiteXy[2 * linkIdx + 1];
+            }
+
             // Calculate distances using the site's first sector (sector 0) for co-sited calculation
             float d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out;
-            calDist(m_topology.cellParams[siteIdx * m_topology.n_sector_per_site], m_topology.utParams[ueIdx], 
+            calDist(site, m_topology.utParams[ueIdx], 
                    d_2d, d_3d, d_2d_in, d_2d_out, d_3d_in, d_3d_out);
 
             // Store distances in link parameters
@@ -1412,7 +1420,7 @@ void slsChan<Tscalar, Tcomplex>::calLinkParam()
 
             // Calculate LOS angles
             float phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa;
-            calLosAngle(m_topology.cellParams[siteIdx * m_topology.n_sector_per_site], m_topology.utParams[ueIdx], d_3d,
+            calLosAngle(site, m_topology.utParams[ueIdx], d_3d,
                        phi_los_aod, phi_los_aoa, theta_los_zod, theta_los_zoa);
 
             // Store LOS angles in link parameters
