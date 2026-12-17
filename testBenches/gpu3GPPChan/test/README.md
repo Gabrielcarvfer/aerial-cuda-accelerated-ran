@@ -33,7 +33,8 @@ test/
 ├── check_ks_gate.py          # KS gate / threshold derivation
 ├── apply_sweep_params.py     # expands sweep_params.yaml into variant configs
 ├── sweep_params.yaml         # EDITABLE sweep specification
-└── ks_thresholds.yaml        # generated KS thresholds (see below)
+├── ks_thresholds.yaml        # generated KS thresholds (see below)
+└── sls_chan_consistency/     # Procedure A, wraparound and LOS override consistency test
 ```
 
 Results land in `./gpu3gppchan_cicd_results/` under the current working
@@ -125,6 +126,46 @@ applied only when `system_level.n_site <= 3`; variants with more sites run
 plain to keep the sweep runtime bounded. Each
 variant's full output is kept in `runs/<variant>/run.log`; bulky H5 artifacts
 are deleted on pass unless `--keep-artifacts` is given.
+
+## Consistency test (Procedure A, wraparound, LOS override)
+
+`sls_chan_consistency/sls_chan_consistency_test` checks the features a system-level
+simulator such as ns-3 5G-LENA drives between `run()` calls: TR 38.901 Sec. 7.6.3.2
+Procedure A (`enable_procedure_a`), per-link site positions for wraparound
+(`setLinkSiteLocations()`) and the regeneration of links whose LOS override changes
+(`setLosOverride()`), and the spatially correlated random fields of the large-scale
+parameters. It builds with the examples (target `sls_chan_consistency_test`),
+needs no input file and no container, runs in about 20 s on a laptop GPU, and its exit
+code is the number of failed checks. `--seed N` changes the drop and `--only NAME` runs
+one group (`zero_velocity`, `invariants`, `los_tracking`, `step_size`, `statistics`,
+`site_positions`, `los_regeneration`, `crn_fields`).
+
+The topology is a seven-site UMa cluster (500 m ISD, one sector per site) with 210
+outdoor UTs moving at 30 km/h. Where possible the expected values come from the geometry
+the test sets up, not from a second implementation of the equations:
+
+| Check | What it validates |
+| --- | --- |
+| `procA_zero_velocity` | UTs at rest keep the drop's cluster delays, powers and directions over 20 updates. |
+| `procA_delay_step` | Each update moves a relative cluster delay by at most 2 \|v\| dt / c, (7.6-9) and (7.6-10a). |
+| `procA_delay_origin` | The first cluster stays at zero delay after the renormalization (7.6-10a). |
+| `procA_power_sum` | The total cluster power is kept when the powers are re-derived from the moved delays (Step 6). |
+| `procA_ray_offsets` | The rays keep their azimuth offsets to the moved cluster means. |
+| `procA_los_alignment_at_drop` | In LOS the zero-delay cluster points along the geometric LOS direction at the drop (Step 7). |
+| `procA_los_tracking` | That cluster follows the geometric LOS direction over 16.7 m of motion (0.1 deg tolerance, against a median change of 1 deg). |
+| `procA_los_doppler_phase` | The accumulated LOS Doppler phase is the integral of 2 pi / lambda (r . v) dt along the trajectory. |
+| `procA_step_size` | 10 ms and 5 ms updates over 1 s give the same NLOS cluster directions within 0.02 deg for 99% of the clusters (a cluster close to the UT keeps a larger first-order step error in some drops). |
+| `procA_spread_statistics` | The delay and arrival angle spread distributions after 2 s match the drop's (two-sample KS at the 1% level). |
+| `wrap_geometry_reference` | Without the override, distances and LOS angles are those of the cell positions. |
+| `wrap_identity` | Site positions equal to the cells' reproduce the realization bit for bit. |
+| `wrap_geometry` | With each link at the closest wrapped copy of its site, every link's distances and LOS angles are those of its own copy. |
+| `wrap_clear` | Clearing the override restores the cells' geometry. |
+| `los_override_one_link` | Under Procedure A a LOS flip redraws that link only; every other link stays bit for bit as in a run without the flip. |
+| `los_override_with_site_move` | A LOS flip followed by a site move in the same update still regenerates every link of the moved site: their pathloss matches a run with the site move alone. |
+| `crn_autocorrelation_axis` | The CRN fields of the LSPs have the exp(-d/dcor) autocorrelation of eq. 7.4-5 at 1 and 2 correlation distances along x and y (0.04 tolerance, d = 10 and 50 m). |
+| `crn_autocorrelation_diagonal` | The same along the diagonal: the fields are isotropic. |
+| `crn_marginal` | The fields are standard normal at any position. |
+| `crn_floors` | Indoor terminals on different floors read independent fields; on the same floor the same field. |
 
 ## Known quirks
 
