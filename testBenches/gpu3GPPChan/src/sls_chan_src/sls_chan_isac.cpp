@@ -23,6 +23,7 @@
  */
 
 #include "sls_chan_isac.hpp"
+#include "sls_chan_crn_field.cuh"
 #include "sls_chan.cuh"
 #include <cmath>
 #include <algorithm>
@@ -1236,45 +1237,6 @@ template void slsChan<float, cuComplex>::generateTargetCIR(
     const IsacCirConfig& isacConfig,
     TargetCIR& targetCIR);
 
-// Local helper: bilinear interpolation of CRN (mirrors large-scale helper)
-namespace {
-inline float getLspAtLocationIsac(float x, float y,
-                                  float maxX, float minX,
-                                  float maxY, float minY,
-                                  const std::vector<std::vector<float>>& crn) {
-    if (crn.empty() || crn[0].empty()) return 0.0f;
-    const float rangeX = maxX - minX;
-    const float rangeY = maxY - minY;
-    if (rangeX < 1e-6f || rangeY < 1e-6f) return 0.0f;
-
-    float normX = (x - minX) / rangeX;
-    float normY = (y - minY) / rangeY;
-    normX = std::clamp(normX, 0.0f, 1.0f);
-    normY = std::clamp(normY, 0.0f, 1.0f);
-
-    const int nX = static_cast<int>(crn.size());
-    const int nY = static_cast<int>(crn[0].size());
-    const float gridX = normX * static_cast<float>(nX - 1);
-    const float gridY = normY * static_cast<float>(nY - 1);
-
-    const int x0 = static_cast<int>(std::floor(gridX));
-    const int y0 = static_cast<int>(std::floor(gridY));
-    const int x1 = std::min(x0 + 1, nX - 1);
-    const int y1 = std::min(y0 + 1, nY - 1);
-    const float dx = gridX - static_cast<float>(x0);
-    const float dy = gridY - static_cast<float>(y0);
-
-    const float v00 = crn[x0][y0];
-    const float v01 = crn[x0][y1];
-    const float v10 = crn[x1][y0];
-    const float v11 = crn[x1][y1];
-
-    const float v0 = v00 * (1.0f - dy) + v01 * dy;
-    const float v1 = v10 * (1.0f - dy) + v11 * dy;
-    return v0 * (1.0f - dx) + v1 * dx;
-}
-}  // namespace
-
 // ============================================================================
 // ISAC LSP generation (mirrors comm LSP flow)
 // ============================================================================
@@ -1294,34 +1256,33 @@ IsacLsp slsChan<Tscalar, Tcomplex>::calIsacLsp(
     float& delta_tau_ns = lsp.delta_tau_ns;
     // Pick CRN based on site index and indoor/LOS state.
 
-    const auto siteCount = static_cast<uint32_t>(m_crnLos.size());
+    const auto siteCount = static_cast<uint32_t>(m_topology.nSite);
     const uint32_t siteIdx = siteCount > 0 ? std::min(crnSiteIdx, siteCount - 1) : 0u;
 
     // Use target location to fetch CRN.
     const float locX = utX;
     const float locY = utY;
+    const uint32_t crnClass = isIndoor ? CRN_CLASS_O2I : (isLos ? CRN_CLASS_LOS : CRN_CLASS_NLOS);
+    // Field of the given LSP index of the class of the link (O2I, LOS or NLOS order)
+    auto crn = [&](uint32_t lspO2i, uint32_t lspLos, uint32_t lspNlos) {
+        const uint32_t lsp = isIndoor ? lspO2i : (isLos ? lspLos : lspNlos);
+        return sampleCrn(siteIdx, crnClass, lsp, locX, locY, h_ut);
+    };
 
-    const float r_SF  = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                             isIndoor ? m_crnO2i[siteIdx][0] : (isLos ? m_crnLos[siteIdx][0] : m_crnNlos[siteIdx][0]));
+    const float r_SF  = crn(0, 0, 0);
     const float r_K   = isIndoor ? 0.0f
-                                 : (isLos ? getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY, m_crnLos[siteIdx][1])
+                                 : (isLos ? sampleCrn(siteIdx, CRN_CLASS_LOS, 1, locX, locY, h_ut)
                                           : 0.0f);
-    const float r_DS  = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                             isIndoor ? m_crnO2i[siteIdx][1] : (isLos ? m_crnLos[siteIdx][2] : m_crnNlos[siteIdx][1]));
-    const float r_ASD = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                             isIndoor ? m_crnO2i[siteIdx][2] : (isLos ? m_crnLos[siteIdx][3] : m_crnNlos[siteIdx][2]));
-    const float r_ASA = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                             isIndoor ? m_crnO2i[siteIdx][3] : (isLos ? m_crnLos[siteIdx][4] : m_crnNlos[siteIdx][3]));
-    const float r_ZSD = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                             isIndoor ? m_crnO2i[siteIdx][4] : (isLos ? m_crnLos[siteIdx][5] : m_crnNlos[siteIdx][4]));
-    const float r_ZSA = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                             isIndoor ? m_crnO2i[siteIdx][5] : (isLos ? m_crnLos[siteIdx][6] : m_crnNlos[siteIdx][5]));
+    const float r_DS  = crn(1, 2, 1);
+    const float r_ASD = crn(2, 3, 2);
+    const float r_ASA = crn(3, 4, 3);
+    const float r_ZSD = crn(4, 5, 4);
+    const float r_ZSA = crn(5, 6, 5);
     
     // Delta Tau CRN: only read if enable_propagation_delay is enabled
     float r_DT = 0.0f;
     if (m_sysConfig->enable_propagation_delay != 0) {
-        r_DT = getLspAtLocationIsac(locX, locY, m_maxX, m_minX, m_maxY, m_minY,
-                                    isIndoor ? m_crnO2i[siteIdx][6] : (isLos ? m_crnLos[siteIdx][7] : m_crnNlos[siteIdx][6]));
+        r_DT = crn(6, 7, 6);
     }
 
     float uncorrVars[LOS_MATRIX_SIZE] = {r_SF, r_K, r_DS, r_ASD, r_ASA, r_ZSD, r_ZSA};

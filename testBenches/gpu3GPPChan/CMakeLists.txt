@@ -21,3 +21,4 @@ if(NOT TARGET gpu3gppchan)
 endif()
 
 add_subdirectory(examples)
+add_subdirectory(test/sls_chan_consistency)

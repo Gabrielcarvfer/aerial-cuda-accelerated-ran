@@ -246,6 +246,16 @@ struct ClusterParams {
     float phi_n_m_AoD[MAX_CLUSTERS * MAX_RAYS];
     float theta_n_m_ZOD[MAX_CLUSTERS * MAX_RAYS];
     float theta_n_m_ZOA[MAX_CLUSTERS * MAX_RAYS];
+
+    // Procedure A state (enable_procedure_a). The Doppler phase of eq 7.5-25 is integrated
+    // across updates so that drifting ray angles do not make it jump; at the drop it is zero
+    // with phaseRefTime = 0, which reproduces the plain 2*pi*(r.v)*t/lambda term.
+    float dopplerPhase[MAX_CLUSTERS * MAX_RAYS];  // accumulated ray Doppler phase [rad]
+    float losDopplerPhase;  // accumulated LOS ray Doppler phase [rad]
+    float phaseRefTime;  // time the accumulated phases refer to [s]
+    float losPhaseD3d;  // d3d of the eq 7.5-29 LOS phase; the drop's distance under Procedure A
+    int8_t xnSign[MAX_CLUSTERS];  // NLOS velocity rotation signs X_n of 7.6.3.2; 0 = not drawn
+    float absDelayRef;  // absolute delay [s] of the zero-delay cluster under Procedure A; < 0 = not set
 };
 
 // Active link parameters
@@ -449,10 +459,62 @@ public:
                 return false;
             }
         }
+        // Under Procedure A only the links whose override changed are redrawn; the
+        // others keep their evolved state. A pending full regeneration stays full.
+        const bool fullPending = m_updateAllLSPs && m_regenMask.empty();
+        if (!fullPending && m_losOverride.size() == nLinks) {
+            if (m_regenMask.size() != nLinks) {
+                m_regenMask.assign(nLinks, 0);
+            }
+            for (size_t i = 0; i < nLinks; ++i) {
+                m_regenMask[i] |= (m_losOverride[i] != losInd[i]) ? 1 : 0;
+            }
+        } else {
+            m_regenMask.clear();
+        }
         m_losOverride.assign(losInd, losInd + nLinks);
         m_losOverrideDirty = true;
+        // LOS conditions the LSPs and cluster params: arm a regeneration
         m_updateLosState = true;
         m_updateAllLSPs = true;
+        m_updatePLAndPenetrationLoss = true;
+        return true;
+    }
+
+    /**
+     * Override the site position (x, y) per site-UT link for the geometry of
+     * the next regeneration: under wraparound a terminal sees one of the
+     * site's wrapped copies, which differs from link to link. Two floats per
+     * link, in link order (site-major). A null pointer with zero links clears
+     * the override. Positions equal to the current ones leave the realization
+     * untouched.
+     */
+    [[nodiscard]] bool setLinkSiteLocations(const float* siteXy, size_t nLinks) {
+        if (siteXy == nullptr && nLinks == 0) {
+            if (!m_linkSiteXy.empty()) {
+                m_linkSiteXy.clear();
+                m_linkSiteXyDirty = false;
+                m_updateAllLSPs = true;
+                m_regenMask.clear();  // a full regeneration covers every link
+                m_updatePLAndPenetrationLoss = true;
+            }
+            return true;
+        }
+        if (siteXy == nullptr || nLinks != m_linkParams.size()) {
+            std::fprintf(stderr,
+                         "setLinkSiteLocations: nLinks=%zu does not match nSite*nUT=%zu -- "
+                         "override ignored\n",
+                         nLinks, m_linkParams.size());
+            return false;
+        }
+        if (m_linkSiteXy.size() == 2 * nLinks &&
+            std::equal(siteXy, siteXy + 2 * nLinks, m_linkSiteXy.begin())) {
+            return true;
+        }
+        m_linkSiteXy.assign(siteXy, siteXy + 2 * nLinks);
+        m_linkSiteXyDirty = true;
+        m_updateAllLSPs = true;
+        m_regenMask.clear();  // a full regeneration covers every link
         m_updatePLAndPenetrationLoss = true;
         return true;
     }
@@ -468,6 +530,7 @@ public:
         if (hadOverride) {
             m_updateLosState = true;
             m_updateAllLSPs = true;
+            m_regenMask.clear();  // a full regeneration covers every link
             m_updatePLAndPenetrationLoss = true;
         }
     }
@@ -889,8 +952,25 @@ private:
 
     /**
      * @brief Generate Common Random Numbers (CRN) for correlated LSP generation
+     *
+     * Draws the key of the CRN fields of a new drop and selects the correlation
+     * distances of the scenario; the fields are sampled at the terminal
+     * positions by sampleCrn (sls_chan_crn_field.cuh).
      */
     void generateCRN();
+
+    /**
+     * @brief Sample the CRN field of one site, condition class and LSP at a terminal
+     *
+     * @param siteIdx Site index
+     * @param cls Condition class (CRN_CLASS_LOS, CRN_CLASS_NLOS or CRN_CLASS_O2I)
+     * @param lsp LSP index within the class
+     * @param x Terminal position x in meters
+     * @param y Terminal position y in meters
+     * @param z Terminal height in meters (selects the floor of indoor terminals)
+     * @return Standard-normal sample
+     */
+    float sampleCrn(uint32_t siteIdx, uint32_t cls, uint32_t lsp, float x, float y, float z) const;
 
     /**
      * @brief Generate Channel Impulse Response (CIR)
@@ -1061,6 +1141,13 @@ private:
      * driver handles and precomputed launch limits.
      */
     void initializeSmallScaleGpuKernels();
+    /**
+     * Moves the drop's clusters to tNow with TR 38.901 7.6.3.2 Procedure A (GPU mode).
+     *
+     * @param tNow time of the new snapshot [s]
+     * @param dt time since the previous snapshot [s]
+     */
+    void procedureAUpdateGPU(float tNow, float dt);
     
     /**
      * @brief Generate Channel Impulse Response using GPU
@@ -1169,9 +1256,11 @@ private:
     float m_minX;
     float m_maxY;
     float m_minY;
-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnLos;  // [site][LSP][x][y]: SF, K, DS, ASD, ASA, ZSD, ZSA per site
-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnNlos;  // [site][LSP][x][y]: SF, DS, ASD, ASA, ZSD, ZSA per site
-    std::vector<std::vector<std::vector<std::vector<float>>>> m_crnO2i;  // [site][LSP][x][y]: SF, DS, ASD, ASA, ZSD, ZSA per site
+    // CRN fields of the current drop (sls_chan_crn_field.cuh); LSP order per class:
+    // LOS SF, K, DS, ASD, ASA, ZSD, ZSA; NLOS and O2I SF, DS, ASD, ASA, ZSD, ZSA; then DT
+    uint64_t m_crnBaseKey{};      // Key of the CRN fields of the current drop
+    uint32_t m_crnGeneration{};   // Number of drops drawn so far
+    float m_crnCorrDist[3][8]{};  // Correlation distances [class][LSP] in meters
 
     cmnLinkParams_t m_cmnLinkParams;
     std::vector<linkParams_t> m_linkParams;  // Link-specific parameters
@@ -1202,9 +1291,16 @@ private:
 
     // Per-link LOS override; the device copy is allocated lazily outside kernels.
     std::vector<uint8_t> m_losOverride;
+    std::vector<uint8_t> m_regenMask; ///< per link: 1 = redraw at the armed regeneration; empty = all links
     uint8_t* m_d_losOverride{};
     size_t m_losOverrideCapacity{};
     bool m_losOverrideDirty{};
+
+    // Per-link site position (x, y) for wraparound; empty when unused.
+    std::vector<float> m_linkSiteXy;
+    float* m_d_linkSiteXy{};
+    size_t m_linkSiteXyCapacity{};
+    bool m_linkSiteXyDirty{};
 
     // Additional pointers for small-scale functions
     AntPanelConfig* m_d_antPanelConfigs;
@@ -1217,17 +1313,10 @@ private:
     CUfunction m_generateCfrRunMode4Function{nullptr};
     int m_cirSharedBudget{48 * 1024};
     
-    // Common Random Number (CRN) arrays for correlated LSP generation
-    float** m_d_crnLos{};   // CRN for LOS scenarios [nSite * m_nCrnLosLsp]
-    float** m_d_crnNlos{};  // CRN for NLOS scenarios [nSite * m_nCrnNlosLsp]
-    float** m_d_crnO2i{};   // CRN for O2I scenarios [nSite * m_nCrnO2iLsp]
+    // Number of CRN fields per condition class
     uint8_t m_nCrnLosLsp{7};   // SF, K, DS, ASD, ASA, ZSD, ZSA, and optional DT
     uint8_t m_nCrnNlosLsp{6};  // SF, DS, ASD, ASA, ZSD, ZSA, and optional DT
     uint8_t m_nCrnO2iLsp{6};   // SF, DS, ASD, ASA, ZSD, ZSA, and optional DT
-    uint32_t m_crnSeed{};   // Seed for CRN generation
-    uint32_t m_crnGridSize{}; // Grid size for CRN (calculated from spatial bounds)
-    uint16_t m_crnAllocatedNSite{}; // Number of sites for which CRN was allocated (to detect size changes)
-    bool m_crnGridsAllocated{}; // Track if individual CRN grids have been allocated
     
     // GPU correlation distance arrays (allocated on GPU)
     float* m_d_corrDistLos{};   // Correlation distances for LOS LSPs

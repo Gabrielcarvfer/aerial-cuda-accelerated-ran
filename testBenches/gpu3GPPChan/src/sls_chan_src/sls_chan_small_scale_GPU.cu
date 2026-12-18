@@ -29,6 +29,14 @@
 #include <stdexcept>
 #include <string>
 
+namespace
+{
+
+// BS polarizations held in the per-cluster ray table of generateCIRKernel
+constexpr uint32_t CIR_MAX_POL = 2;
+
+} // namespace
+
 // Helper device function to wrap azimuth angle to [-180, 180] degrees
 __device__ __forceinline__ float wrapAzimuthGPU(const float phi) {
     float wrapped = fmodf(phi + 180.0f, 360.0f);
@@ -698,8 +706,215 @@ __global__ void calClusterRayKernel(
         }
     }
     
+    for (uint32_t i = 0; i < ClusterParams::MAX_CLUSTERS * ClusterParams::MAX_RAYS; ++i) {
+        clusterParams[linkIdx].dopplerPhase[i] = 0.0f;
+    }
+    for (uint32_t i = 0; i < ClusterParams::MAX_CLUSTERS; ++i) {
+        clusterParams[linkIdx].xnSign[i] = 0;
+    }
+    clusterParams[linkIdx].losDopplerPhase = 0.0f;
+    clusterParams[linkIdx].phaseRefTime = 0.0f;
+    clusterParams[linkIdx].losPhaseD3d = linkParams[linkIdx].d3d;
+    clusterParams[linkIdx].absDelayRef = -1.0f;
+
     // Store updated curandState back to global memory
     curandStates[globalThreadId] = localState;
+}
+
+// Velocity rotation of TR 38.901 7.6.3.2 (7.6-10b/c) for an NLOS cluster; only the horizontal
+// components are produced, as in the ns-3 reference implementation.
+__device__ float2 procARotateVelocity(float alpha, float beta, float gamma, float eta,
+                                      float vx, float vy, int xn)
+{
+    const float sa = sinf(alpha), ca = cosf(alpha);
+    const float sb = sinf(beta), cb = cosf(beta);
+    const float sg = sinf(gamma), cg = cosf(gamma);
+    const float se = sinf(eta), ce = cosf(eta);
+    float2 r;
+    r.x = (ca * cb * cg * ce - sa * se * xn - ca * sb * sg * ce) * vx +
+          (-ca * cb * cg * se - sa * ce * xn + ca * sb * sg * se) * vy;
+    r.y = (sa * cb * cg * ce + ca * se * xn - sa * sb * sg * ce) * vx +
+          (-sa * cb * cg * se + ca * ce * xn + sa * sb * sg * se) * vy;
+    return r;
+}
+
+__device__ float procAWrapAzimuth(float deg)
+{
+    deg = fmodf(deg + 180.0f, 360.0f);
+    return (deg < 0.0f ? deg + 360.0f : deg) - 180.0f;
+}
+
+// Direction (azimuth, zenith) in radians with the zenith brought into [0, pi]: a zenith
+// mirrored across a pole moves the azimuth by pi, so the direction itself is unchanged
+__device__ void procACanonicalDirection(float az, float zen, float& azOut, float& zenOut)
+{
+    const float twoPi = 2.0f * M_PI;
+    zen = fmodf(zen, twoPi);
+    if (zen < 0.0f) zen += twoPi;
+    if (zen > M_PI) {
+        zen = twoPi - zen;
+        az += M_PI;
+    }
+    azOut = az;
+    zenOut = zen;
+}
+
+// TR 38.901 7.6.3.2 Procedure A: moves the drop's clusters from tPrev to tNow for a UT moving
+// at its (constant) velocity with static BSs. Cluster delays follow (7.6-9)-(7.6-10a), powers
+// are re-derived from the moved delays as in Step 6 keeping each cluster's shadowing term,
+// angles follow (7.6-11)-(7.6-14) and the rays keep their offsets to the moved cluster means.
+// Zeniths stay in the generator's representation, which can lie outside [0, 180] deg: the
+// updates of (7.6-11)-(7.6-14) give the same direction in either representation, whereas
+// folding a zenith without moving its azimuth by 180 deg would mirror the cluster.
+// Must run before the link geometry is moved to tNow: the accumulated Doppler phases are
+// integrated with the angles that held over [tPrev, tNow].
+__global__ void procedureAKernel(
+    const UtParam* utParams,
+    const LinkParams* linkParams,
+    const CmnLinkParams* cmnLinkParams,
+    ClusterParams* clusterParams,
+    uint32_t nUT,
+    float tNow,
+    float dt,
+    uint32_t seed)
+{
+    const uint32_t siteIdx = blockIdx.x;
+    const uint32_t ueIdx = blockIdx.y * blockDim.x + threadIdx.x;
+    if (ueIdx >= nUT) return;
+    const uint32_t linkIdx = siteIdx * nUT + ueIdx;
+
+    ClusterParams& cp = clusterParams[linkIdx];
+    const LinkParams& link = linkParams[linkIdx];
+    const float d2r = M_PI / 180.0f;
+    const float r2d = 180.0f / M_PI;
+    const float c0 = 3.0e8f;
+    const float vx = utParams[ueIdx].velocity[0];
+    const float vy = utParams[ueIdx].velocity[1];
+    const float vz = utParams[ueIdx].velocity[2];
+    const float k = 2.0f * M_PI / cmnLinkParams->lambda_0;
+    const float twoPi = 2.0f * M_PI;
+    const uint16_t nCluster = cp.nCluster;
+    const uint16_t nRay = cp.nRayPerCluster;
+
+    // Integrate the eq 7.5-25 Doppler phases over the interval with the angles that held in it
+    const float span = tNow - cp.phaseRefTime;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(nCluster) * nRay; ++i) {
+        const float th = cp.theta_n_m_ZOA[i] * d2r;
+        const float ph = cp.phi_n_m_AoA[i] * d2r;
+        const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
+        cp.dopplerPhase[i] = fmodf(cp.dopplerPhase[i] + k * rv * span, twoPi);
+    }
+    {
+        const float th = link.theta_LOS_ZOA * d2r;
+        const float ph = link.phi_LOS_AOA * d2r;
+        const float rv = sinf(th) * cosf(ph) * vx + sinf(th) * sinf(ph) * vy + cosf(th) * vz;
+        cp.losDopplerPhase = fmodf(cp.losDopplerPhase + k * rv * span, twoPi);
+    }
+    cp.phaseRefTime = tNow;
+    if (dt <= 0.0f || nCluster == 0) return;
+
+    const uint8_t isO2I = (utParams[ueIdx].outdoor_ind == 0);
+    const bool los = link.losInd && !isO2I;
+    const uint8_t lspIdx = isO2I ? 2 : link.losInd;
+    // The denominators of (7.6-11)-(7.6-14) need absolute delays, in seconds. The normalized
+    // delays carry neither d3d / c nor the NLOS excess delay and are renormalized at every
+    // update, (7.6-10a), so the absolute delay of the zero-delay cluster is carried along:
+    // d3d / c (plus the NLOS excess delay) at the drop, then moved by each renormalization
+    if (cp.absDelayRef < 0.0f) {
+        cp.absDelayRef = link.d3d / c0 + (los ? 0.0f : link.delta_tau);
+    }
+    const float tauOffset = cp.absDelayRef;
+
+    // LOS delays carry the C_tau scaling of (7.5-4); the Step 6 powers use unscaled delays
+    float cTau = 1.0f;
+    if (los) {
+        const float K = link.K;
+        cTau = 0.7705f - 0.0433f * K + 0.0002f * K * K + 0.000017f * K * K * K;
+    }
+    const float r_tau = cmnLinkParams->r_tao[lspIdx];
+    const float DS = link.DS;  // ns
+
+    float newDelay[ClusterParams::MAX_CLUSTERS];
+    float minDelay = 3.0e38f;
+    float powerSum = 0.0f;
+    float newPowerSum = 0.0f;
+    for (uint16_t n = 0; n < nCluster; ++n) {
+        const float zoa = cp.theta_n_ZOA[n] * d2r;
+        const float aoa = cp.phi_n_AoA[n] * d2r;
+        const float zod = cp.theta_n_ZOD[n] * d2r;
+        const float aod = cp.phi_n_AoD[n] * d2r;
+        const float sZoa = sinf(zoa), cZoa = cosf(zoa);
+        const float sAoa = sinf(aoa), cAoa = cosf(aoa);
+        const float sZod = sinf(zod), cZod = cosf(zod);
+        const float sAod = sinf(aod), cAod = cosf(aod);
+
+        // (7.6-9): the static BS contributes no r_tx.v_tx term
+        const float rv = sZoa * cAoa * vx + sZoa * sAoa * vy;
+        newDelay[n] = cp.delays[n] - rv / c0 * dt * 1.0e9f;
+        minDelay = fminf(minDelay, newDelay[n]);
+
+        float2 vPrimeRx;
+        float2 vPrimeTx = make_float2(-vx, -vy);
+        if (los) {
+            vPrimeRx = make_float2(vx, vy);
+        } else {
+            if (cp.xnSign[n] == 0) {
+                // X_n is drawn once per cluster and reused at every update; a hash keeps the
+                // drop's random streams untouched
+                uint32_t h = seed ^ (linkIdx * 0x9E3779B1u) ^ (n * 0x85EBCA77u);
+                h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+                cp.xnSign[n] = (h & 1u) ? 1 : -1;
+            }
+            // The generator keeps cluster zeniths outside [0, 180] deg where (7.5-19) puts
+            // them; the rotation angles are defined for the canonical direction
+            float aodC, zodC, aoaC, zoaC;
+            procACanonicalDirection(aod, zod, aodC, zodC);
+            procACanonicalDirection(aoa, zoa, aoaC, zoaC);
+            vPrimeRx = procARotateVelocity(M_PI + aodC, M_PI / 2 - zodC, M_PI / 2 - zoaC, -aoaC,
+                                           vx, vy, cp.xnSign[n]);
+        }
+
+        const float tauAbs = cp.delays[n] * 1.0e-9f + tauOffset;
+        const float dAod = r2d * (-sAod * vPrimeRx.x + cAod * vPrimeRx.y) / (c0 * tauAbs * sZod) * dt;
+        // Projections on the spherical unit vectors phi_hat = (-sin phi, cos phi, 0) and
+        // theta_hat = (cos theta cos phi, cos theta sin phi, -sin theta); the static BS and the
+        // horizontal UT velocity leave out the z terms
+        const float dZod = r2d * (cZod * cAod * vPrimeRx.x + cZod * sAod * vPrimeRx.y) / (c0 * tauAbs) * dt;
+        const float dAoa = r2d * (-sAoa * vPrimeTx.x + cAoa * vPrimeTx.y) / (c0 * tauAbs * sZoa) * dt;
+        const float dZoa = r2d * (cZoa * cAoa * vPrimeTx.x + cZoa * sAoa * vPrimeTx.y) / (c0 * tauAbs) * dt;
+
+        cp.phi_n_AoD[n] = procAWrapAzimuth(cp.phi_n_AoD[n] + dAod);
+        cp.theta_n_ZOD[n] += dZod;
+        cp.phi_n_AoA[n] = procAWrapAzimuth(cp.phi_n_AoA[n] + dAoa);
+        cp.theta_n_ZOA[n] += dZoa;
+        for (uint16_t m = 0; m < nRay; ++m) {
+            const uint32_t i = n * nRay + m;
+            cp.phi_n_m_AoD[i] = procAWrapAzimuth(cp.phi_n_m_AoD[i] + dAod);
+            cp.theta_n_m_ZOD[i] += dZod;
+            cp.phi_n_m_AoA[i] = procAWrapAzimuth(cp.phi_n_m_AoA[i] + dAoa);
+            cp.theta_n_m_ZOA[i] += dZoa;
+        }
+    }
+
+    // (7.6-10a) renormalization, then Step 6 with each cluster's shadowing term kept: only the
+    // exponential delay factor of (7.5-5) changes
+    cp.absDelayRef += minDelay * 1.0e-9f;
+    for (uint16_t n = 0; n < nCluster; ++n) {
+        newDelay[n] -= minDelay;
+        powerSum += cp.powers[n];
+        if (DS > 0.0f) {
+            const float dTau = (newDelay[n] - cp.delays[n]) * cTau;
+            cp.powers[n] *= expf(-dTau * (r_tau - 1.0f) / (r_tau * DS));
+        }
+        newPowerSum += cp.powers[n];
+        cp.delays[n] = newDelay[n];
+    }
+    if (newPowerSum > 0.0f) {
+        const float scale = powerSum / newPowerSum;
+        for (uint16_t n = 0; n < nCluster; ++n) {
+            cp.powers[n] *= scale;
+        }
+    }
 }
 
 // GPU kernel to generate CIR
@@ -710,8 +925,8 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
                                   const CmnLinkParams* cmnLinkParams, const SimConfig* simConfig,
                                   const AntPanelConfig* antPanelConfigs, const SystemLevelConfig* sysConfig,
                                   uint32_t nActiveLinks, float refTime, curandState* curandStates) {
-    // Dynamic shared memory: layout [blockDim.x][nUtAnt][N_MAX_TAPS] Tcomplex
-    // Sized at launch as: nCellAnt * nUtAnt * N_MAX_TAPS * sizeof(Tcomplex)
+    // Dynamic shared memory: the per-cluster ray tables, then one [nUtAnt] tap slot per
+    // thread. Antennas beyond blockDim.x are covered by the strided BS-antenna loop.
     extern __shared__ Tcomplex H_link_ue_shared[];
     uint32_t activeLinkIdx = blockIdx.x;
     uint32_t snapshotIdx = blockIdx.y;
@@ -873,13 +1088,6 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
         return;  // Skip the complex small scale fading calculations
     }
     
-    // Robust BS-antenna parallelization via a strided loop (below): this decouples the
-    // thread count from the antenna count, so nCellAnt may exceed blockDim.x (e.g. 128/256
-    // massive-MIMO configs). Each thread owns ONE fixed shared-memory slice indexed by
-    // threadIdx.x and reuses it across every BS antenna it processes, so total shared memory
-    // is bounded by blockDim.x rather than by nCellAnt.
-    Tcomplex* H_link_ue = H_link_ue_shared + threadIdx.x * nUtAnt * N_MAX_TAPS;
-
     // Pre-calculate K_R for LOS power adjustment
     float K_R = 0.0f;
     float losPower = 0.0f;
@@ -948,147 +1156,228 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
         }
     }
 
-    // Strided loop over BS antennas: thread t processes antennas t, t+blockDim.x, ...
-    // For nCellAnt <= blockDim.x this runs exactly once per thread (bsAntIdx == threadIdx.x),
-    // i.e. identical to the one-thread-per-antenna scheme; for larger nCellAnt each thread
-    // handles several antennas sequentially, reusing its shared slice. No __syncthreads() may
-    // appear inside this loop (per-thread trip counts differ) — the only barrier is after it.
-    for (uint16_t bsAntIdx = (uint16_t)threadIdx.x; bsAntIdx < nCellAnt; bsAntIdx += (uint16_t)blockDim.x) {
-        // Initialize H_link_ue to zero for this BS antenna's thread
-        for (int i = 0; i < N_MAX_TAPS * nUtAnt; i++) {
-            H_link_ue[i] = make_cuComplex(0.0f, 0.0f);
-        }
-        uint16_t denseSlot = 0;  // walks the precomputed dense tap table in the same order
+    // Per-cluster ray tables, built once per block and shared by every BS-antenna thread:
+    // everything in a ray coefficient except the BS array phase (term5) is independent of
+    // the BS antenna, so computing it per thread repeated the GCS->LCS rotations, the field
+    // patterns, the UT array phases and the Doppler phasor nCellAnt times. The per-thread
+    // arithmetic below is the same as computeTxRayTermsGPU + computeRxRayContribGPU.
+    //   rxTab[r][u] = {F_rx_theta, F_rx_phi, term4.x, term4.y}
+    //   t6Tab[r]    = term6 (Doppler)
+    //   txTab[r][p] = {s0.x, s0.y, s1.x, s1.y} (polarization matrix * F_tx, before term5)
+    //   dirTab[r]   = {sin_zod, cos_zod, sin_aod}
+    //   acc         = one dense tap slot [nUtAnt] per thread
+    const uint32_t utP = utAntPanelConfig.antSize[4];
+    const uint32_t cellP = cellAntPanelConfig.antSize[4];
+    float* rxTab = reinterpret_cast<float*>(H_link_ue_shared);
+    float* t6Tab = rxTab + ClusterParams::MAX_RAYS * nUtAnt * 4;
+    float* txTab = t6Tab + ClusterParams::MAX_RAYS * 2;
+    float* dirTab = txTab + ClusterParams::MAX_RAYS * CIR_MAX_POL * 4;
+    Tcomplex* acc = reinterpret_cast<Tcomplex*>(dirTab + ClusterParams::MAX_RAYS * 3) +
+                    threadIdx.x * nUtAnt;
+    const float d2r = M_PI / 180.0f;
+    const uint32_t sectorBase = ((sysConfig->n_sector_per_site > 0 ? cid % sysConfig->n_sector_per_site : 0) %
+                                 ClusterParams::MAX_SECTORS) * ClusterParams::PHASE_SECTOR_STRIDE;
 
-        // Process all clusters for this specific BS antenna
-        for (uint16_t clusterIdx = 0; clusterIdx < nCluster; clusterIdx++) {
-            // Check if this is one of the two strongest clusters for sub-clustering
-            bool isStrongestCluster = (clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[0] ||
-                                    clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[1]);
+    // Strided loop over BS antennas. The trip count is uniform across the block (inactive
+    // threads only help build the tables) so the per-cluster barriers are legal.
+    for (uint32_t bsBase = 0; bsBase < nCellAnt; bsBase += blockDim.x) {
+        const uint32_t bsAntIdx = bsBase + threadIdx.x;
+        const bool active = bsAntIdx < nCellAnt;
+        Tcomplex* cirCoeBase = &cirCoe[snapshotOffset];
 
-            if (isStrongestCluster) {
-                // Two strongest clusters: Table 7.5-5 sub-clusters, one dense tap slot each.
-                // Each ray keeps the plain eq 7.5-28 amplitude sqrt(P_n/M); the 10/20-6/20-4/20
-                // sub-cluster power split arises from the ray-set sizes alone, so no extra
-                // per-sub-cluster amplitude factor may be applied.
-                for (int subClusterIdx = 0; subClusterIdx < cmnLinkParams->nSubCluster; subClusterIdx++) {
-                    const uint16_t* rays = nullptr;
-                    int nRays = 0;
+        // BS element position (38.901 Fig 7.3-1: panel in the y-z plane)
+        const int txM = cellAntPanelConfig.antSize[2];
+        const int txN = cellAntPanelConfig.antSize[3];
+        const uint32_t p_tx = active ? bsAntIdx % cellP : 0;
+        const float d_bar_tx_y = ((bsAntIdx / cellP) % txN) * cellAntPanelConfig.antSpacing[2];
+        const float d_bar_tx_z = ((bsAntIdx / (txN * cellP)) % txM) * cellAntPanelConfig.antSpacing[3];
 
-                    // Use subcluster ray arrays from cmnLinkParams struct
-                    if (subClusterIdx == 0) {
-                        rays = cmnLinkParams->raysInSubCluster0;
-                        nRays = cmnLinkParams->raysInSubClusterSizes[0];
-                    } else if (subClusterIdx == 1) {
-                        rays = cmnLinkParams->raysInSubCluster1;
-                        nRays = cmnLinkParams->raysInSubClusterSizes[1];
-                    } else if (subClusterIdx == 2) {
-                        rays = cmnLinkParams->raysInSubCluster2;
-                        nRays = cmnLinkParams->raysInSubClusterSizes[2];
-                    }
-
-                    // Process rays in this subcluster using defined ray indices
-                    for (uint16_t rayIdx = 0; rayIdx < nRays; ++rayIdx) {
-                        // Get ray parameters using specific ray indices from defined arrays
-                        int rayGlobalIdx = clusterIdx * nRayPerCluster + rays[rayIdx];
-                        float theta_ZOA_gcs = clusterParams[lspReadIdx].theta_n_m_ZOA[rayGlobalIdx];
-                        float phi_AOA_gcs = clusterParams[lspReadIdx].phi_n_m_AoA[rayGlobalIdx];
-                        // eq 7.1-7/-8/-15: map GCS ray angles into each panel's LCS
-                        // (orientation: [1]=bearing alpha, [0]=downtilt beta, [2]=roll gamma)
-                        float theta_ZOA, phi_AOA, psi_rx;
-                        gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
-                                 theta_ZOA_gcs, phi_AOA_gcs, theta_ZOA, phi_AOA, psi_rx);
-                        float theta_ZOD, phi_AOD, psi_tx;
-                        gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
-                                 clusterParams[lspReadIdx].theta_n_m_ZOD[rayGlobalIdx],
-                                 clusterParams[lspReadIdx].phi_n_m_AoD[rayGlobalIdx],
-                                 theta_ZOD, phi_AOD, psi_tx);
-                        float xpr = clusterParams[lspReadIdx].xpr[rayGlobalIdx];
-                        const float* randomPhase = &clusterParams[lspReadIdx].randomPhases[((sysConfig->n_sector_per_site > 0 ? cid % sysConfig->n_sector_per_site : 0) % ClusterParams::MAX_SECTORS) * ClusterParams::PHASE_SECTOR_STRIDE + rayGlobalIdx * 4];
-
-                        // Precompute Tx-side terms once per (ray, bsAnt), reuse across utAnts
-                        Tcomplex tx_pol[2];
-                        computeTxRayTermsGPU<Tcomplex>(
-                            cellAntPanelConfig, bsAntIdx, theta_ZOD, phi_AOD,
-                            psi_tx, xpr, randomPhase, tx_pol);
-
-                        float clusterPower = clusterParams[lspReadIdx].powers[clusterIdx];
-                        if (losInd && !isO2I && clusterIdx == 0) {
-                            clusterPower -= losPower;
-                            clusterPower = fmaxf(clusterPower, 0.0f);
-                        }
-                        float power = sqrtf(clusterPower / nRayPerCluster);
-
-                        for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
-                            Tcomplex rayCoeff = computeRxRayContribGPU<Tcomplex>(
-                                utAntPanelConfig, utAntIdx, theta_ZOA, phi_AOA,
-                                theta_ZOA_gcs, phi_AOA_gcs,
-                                psi_rx, snapshotTime, utVelocityPolar,
-                                cmnLinkParams->lambda_0, tx_pol);
-                            int hlinkIndex = utAntIdx * N_MAX_TAPS + denseSlot;
-                            H_link_ue[hlinkIndex] = cuCaddf(H_link_ue[hlinkIndex],
-                                make_cuComplex(rayCoeff.x * power, rayCoeff.y * power));
-                        }
-                    }
-                    denseSlot++;  // one dense tap slot per sub-cluster
+        if (active) {
+            for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+                for (uint16_t tap = 0; tap < N_MAX_TAPS; tap++) {
+                    cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + tap] = make_cuComplex(0.0f, 0.0f);
                 }
             }
-            else {
-                // Process regular cluster (one dense tap slot)
-                for (uint16_t rayIdx = 0; rayIdx < nRayPerCluster; rayIdx++) {
-                    int rayGlobalIdx = clusterIdx * nRayPerCluster + rayIdx;
-                    float theta_ZOA_gcs = clusterParams[lspReadIdx].theta_n_m_ZOA[rayGlobalIdx];
-                    float phi_AOA_gcs = clusterParams[lspReadIdx].phi_n_m_AoA[rayGlobalIdx];
-                    // eq 7.1-7/-8/-15: map GCS ray angles into each panel's LCS
-                    // (orientation: [1]=bearing alpha, [0]=downtilt beta, [2]=roll gamma)
-                    float theta_ZOA, phi_AOA, psi_rx;
-                    gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
-                             theta_ZOA_gcs, phi_AOA_gcs, theta_ZOA, phi_AOA, psi_rx);
-                    float theta_ZOD, phi_AOD, psi_tx;
-                    gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
-                             clusterParams[lspReadIdx].theta_n_m_ZOD[rayGlobalIdx],
-                             clusterParams[lspReadIdx].phi_n_m_AoD[rayGlobalIdx],
-                             theta_ZOD, phi_AOD, psi_tx);
-                    float xpr = clusterParams[lspReadIdx].xpr[rayGlobalIdx];
-                    const float* randomPhase = &clusterParams[lspReadIdx].randomPhases[((sysConfig->n_sector_per_site > 0 ? cid % sysConfig->n_sector_per_site : 0) % ClusterParams::MAX_SECTORS) * ClusterParams::PHASE_SECTOR_STRIDE + rayGlobalIdx * 4];
+        }
 
-                    // Precompute Tx-side terms once per (ray, bsAnt)
-                    Tcomplex tx_pol[2];
-                    computeTxRayTermsGPU<Tcomplex>(
-                        cellAntPanelConfig, bsAntIdx, theta_ZOD, phi_AOD,
-                        psi_tx, xpr, randomPhase, tx_pol);
+        uint16_t denseSlot = 0;  // walks the precomputed dense tap table in the same order
+        for (uint16_t clusterIdx = 0; clusterIdx < nCluster; clusterIdx++) {
+            __syncthreads();  // previous cluster's tables are no longer read
+            const uint32_t rayBase = clusterIdx * nRayPerCluster;
 
-                    float clusterPower = clusterParams[lspReadIdx].powers[clusterIdx];
-                    if (losInd && !isO2I && clusterIdx == 0) {
-                        clusterPower -= losPower;
-                        clusterPower = fmaxf(clusterPower, 0.0f);
-                    }
-                    float power = sqrtf(clusterPower / nRayPerCluster);
+            // UT side: one item per (ray, UT antenna)
+            for (uint32_t k = threadIdx.x; k < nRayPerCluster * nUtAnt; k += blockDim.x) {
+                const uint32_t r = k / nUtAnt;
+                const uint32_t utAntIdx = k % nUtAnt;
+                const float theta_ZOA_gcs = clusterParams[lspReadIdx].theta_n_m_ZOA[rayBase + r];
+                const float phi_AOA_gcs = clusterParams[lspReadIdx].phi_n_m_AoA[rayBase + r];
+                float theta_ZOA, phi_AOA, psi_rx;
+                gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
+                         theta_ZOA_gcs, phi_AOA_gcs, theta_ZOA, phi_AOA, psi_rx);
 
+                const int rxM = utAntPanelConfig.antSize[2];
+                const int rxN = utAntPanelConfig.antSize[3];
+                const float d_bar_rx_y = ((utAntIdx / utP) % rxN) * utAntPanelConfig.antSpacing[2];
+                const float d_bar_rx_z = ((utAntIdx / (rxN * utP)) % rxM) * utAntPanelConfig.antSpacing[3];
+
+                float F_rx_theta, F_rx_phi;
+                calculateFieldComponentsGPU(utAntPanelConfig, theta_ZOA, phi_AOA,
+                                            utAntPanelConfig.antPolarAngles[utAntIdx % utP],
+                                            F_rx_theta, F_rx_phi);
+                {
+                    float c_psi = cosf(psi_rx), s_psi = sinf(psi_rx);
+                    float Ft = c_psi * F_rx_theta - s_psi * F_rx_phi;
+                    float Fp = s_psi * F_rx_theta + c_psi * F_rx_phi;
+                    F_rx_theta = Ft;
+                    F_rx_phi = Fp;
+                }
+                const float theta_ZOA_rad = theta_ZOA * d2r;
+                const float phi_AOA_rad = phi_AOA * d2r;
+                const float sin_zoa = sinf(theta_ZOA_rad), cos_zoa = cosf(theta_ZOA_rad);
+                const float sin_aoa = sinf(phi_AOA_rad);
+                const float dot_rx = sin_zoa * sin_aoa * d_bar_rx_y + cos_zoa * d_bar_rx_z;
+                float* e = &rxTab[(r * nUtAnt + utAntIdx) * 4];
+                e[0] = F_rx_theta;
+                e[1] = F_rx_phi;
+                e[2] = cosf(2.0f * M_PI * dot_rx);
+                e[3] = sinf(2.0f * M_PI * dot_rx);
+
+                if (utAntIdx == 0) {
+                    // Doppler per eq 7.5-25: r_rx (from GCS ray angles) dot GCS velocity
+                    const float theta_gcs_rad = theta_ZOA_gcs * d2r;
+                    const float phi_gcs_rad = phi_AOA_gcs * d2r;
+                    const float sin_zoa_gcs = sinf(theta_gcs_rad);
+                    const float doppler_phase = 2.0f * M_PI
+                        * (sin_zoa_gcs * cosf(phi_gcs_rad) * utVelocityPolar[0]
+                         + sin_zoa_gcs * sinf(phi_gcs_rad) * utVelocityPolar[1]
+                         + cosf(theta_gcs_rad)             * utVelocityPolar[2])
+                        / cmnLinkParams->lambda_0 * (snapshotTime - clusterParams[lspReadIdx].phaseRefTime)
+                        + clusterParams[lspReadIdx].dopplerPhase[rayBase + r];
+                    t6Tab[r * 2] = cosf(doppler_phase);
+                    t6Tab[r * 2 + 1] = sinf(doppler_phase);
+                }
+            }
+
+            // BS side: one item per (ray, BS polarization)
+            for (uint32_t k = threadIdx.x; k < nRayPerCluster * cellP; k += blockDim.x) {
+                const uint32_t r = k / cellP;
+                const uint32_t p = k % cellP;
+                float theta_ZOD, phi_AOD, psi_tx;
+                gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
+                         clusterParams[lspReadIdx].theta_n_m_ZOD[rayBase + r],
+                         clusterParams[lspReadIdx].phi_n_m_AoD[rayBase + r],
+                         theta_ZOD, phi_AOD, psi_tx);
+                float F_tx_theta, F_tx_phi;
+                calculateFieldComponentsGPU(cellAntPanelConfig, theta_ZOD, phi_AOD,
+                                            cellAntPanelConfig.antPolarAngles[p],
+                                            F_tx_theta, F_tx_phi);
+                {
+                    float c_psi = cosf(psi_tx), s_psi = sinf(psi_tx);
+                    float Ft = c_psi * F_tx_theta - s_psi * F_tx_phi;
+                    float Fp = s_psi * F_tx_theta + c_psi * F_tx_phi;
+                    F_tx_theta = Ft;
+                    F_tx_phi = Fp;
+                }
+                const float* randomPhase = &clusterParams[lspReadIdx].randomPhases[sectorBase + (rayBase + r) * 4];
+                const float sqrt_kappa = sqrtf(clusterParams[lspReadIdx].xpr[rayBase + r]);
+                const Tcomplex t00 = make_cuComplex( cosf(randomPhase[0]),               sinf(randomPhase[0]));
+                const Tcomplex t01 = make_cuComplex( cosf(randomPhase[1]) / sqrt_kappa,  sinf(randomPhase[1]) / sqrt_kappa);
+                const Tcomplex t10 = make_cuComplex( cosf(randomPhase[2]) / sqrt_kappa,  sinf(randomPhase[2]) / sqrt_kappa);
+                const Tcomplex t11 = make_cuComplex( cosf(randomPhase[3]),               sinf(randomPhase[3]));
+                float* e = &txTab[(r * CIR_MAX_POL + p) * 4];
+                e[0] = t00.x * F_tx_theta + t01.x * F_tx_phi;
+                e[1] = t00.y * F_tx_theta + t01.y * F_tx_phi;
+                e[2] = t10.x * F_tx_theta + t11.x * F_tx_phi;
+                e[3] = t10.y * F_tx_theta + t11.y * F_tx_phi;
+                if (p == 0) {
+                    const float theta_ZOD_rad = theta_ZOD * d2r;
+                    const float phi_AOD_rad = phi_AOD * d2r;
+                    dirTab[r * 3] = sinf(theta_ZOD_rad);
+                    dirTab[r * 3 + 1] = cosf(theta_ZOD_rad);
+                    dirTab[r * 3 + 2] = sinf(phi_AOD_rad);
+                }
+            }
+            __syncthreads();
+
+            if (!active) {
+                continue;
+            }
+
+            float clusterPower = clusterParams[lspReadIdx].powers[clusterIdx];
+            if (losInd && !isO2I && clusterIdx == 0) {
+                clusterPower -= losPower;
+                clusterPower = fmaxf(clusterPower, 0.0f);
+            }
+            const float power = sqrtf(clusterPower / nRayPerCluster);
+
+            // Accumulate rays[0..nRays) of this cluster into one dense slot, then add the
+            // slot to its sparse (sorted-unique) tap so cirCoe rows stay aligned with
+            // cirNormDelay; colliding raster taps accumulate into the same sparse slot.
+            auto accumulateSlot = [&](const uint16_t* rays, int nRays) {
+                for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+                    acc[utAntIdx] = make_cuComplex(0.0f, 0.0f);
+                }
+                for (int i = 0; i < nRays; ++i) {
+                    const uint32_t r = rays ? rays[i] : i;
+                    const float* dir = &dirTab[r * 3];
+                    const float dot_tx = dir[0] * dir[2] * d_bar_tx_y + dir[1] * d_bar_tx_z;
+                    const Tcomplex term5 = make_cuComplex(cosf(2.0f * M_PI * dot_tx), sinf(2.0f * M_PI * dot_tx));
+                    const float* s = &txTab[(r * CIR_MAX_POL + p_tx) * 4];
+                    const Tcomplex tx0 = cuCmulf(make_cuComplex(s[0], s[1]), term5);
+                    const Tcomplex tx1 = cuCmulf(make_cuComplex(s[2], s[3]), term5);
+                    const Tcomplex term6 = make_cuComplex(t6Tab[r * 2], t6Tab[r * 2 + 1]);
                     for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
-                        Tcomplex rayCoeff = computeRxRayContribGPU<Tcomplex>(
-                            utAntPanelConfig, utAntIdx, theta_ZOA, phi_AOA,
-                            theta_ZOA_gcs, phi_AOA_gcs,
-                            psi_rx, snapshotTime, utVelocityPolar,
-                            cmnLinkParams->lambda_0, tx_pol);
-                        int hlinkIndex = utAntIdx * N_MAX_TAPS + denseSlot;
-                        H_link_ue[hlinkIndex] = cuCaddf(H_link_ue[hlinkIndex],
+                        const float* e = &rxTab[(r * nUtAnt + utAntIdx) * 4];
+                        const Tcomplex dot_pol = make_cuComplex(tx0.x * e[0] + tx1.x * e[1],
+                                                                tx0.y * e[0] + tx1.y * e[1]);
+                        const Tcomplex rayCoeff = cuCmulf(cuCmulf(dot_pol, make_cuComplex(e[2], e[3])), term6);
+                        acc[utAntIdx] = cuCaddf(acc[utAntIdx],
                             make_cuComplex(rayCoeff.x * power, rayCoeff.y * power));
                     }
                 }
+                if (denseSlot < tapCount) {
+                    const uint16_t sparseIdx = denseToSparse[denseSlot];
+                    for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
+                        Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparseIdx];
+                        dst = cuCaddf(dst, acc[utAntIdx]);
+                    }
+                }
                 denseSlot++;
+            };
+
+            const bool isStrongestCluster = (clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[0] ||
+                                             clusterIdx == clusterParams[lspReadIdx].strongest2clustersIdx[1]);
+            if (isStrongestCluster) {
+                // Two strongest clusters: Table 7.5-5 sub-clusters, one dense tap slot each.
+                // Each ray keeps the plain eq 7.5-28 amplitude sqrt(P_n/M); the 10/20-6/20-4/20
+                // sub-cluster power split arises from the ray-set sizes alone.
+                for (int subClusterIdx = 0; subClusterIdx < cmnLinkParams->nSubCluster; subClusterIdx++) {
+                    if (subClusterIdx == 0) {
+                        accumulateSlot(cmnLinkParams->raysInSubCluster0, cmnLinkParams->raysInSubClusterSizes[0]);
+                    } else if (subClusterIdx == 1) {
+                        accumulateSlot(cmnLinkParams->raysInSubCluster1, cmnLinkParams->raysInSubClusterSizes[1]);
+                    } else if (subClusterIdx == 2) {
+                        accumulateSlot(cmnLinkParams->raysInSubCluster2, cmnLinkParams->raysInSubClusterSizes[2]);
+                    } else {
+                        accumulateSlot(nullptr, 0);
+                    }
+                }
+            } else {
+                accumulateSlot(nullptr, nRayPerCluster);
             }
         }
 
-        // Handle LOS case if present (like CPU reference)
-        if (losInd && !isO2I) {
+        if (!active) {
+            continue;
+        }
+
+        // LOS component, added to the first dense slot (like CPU reference); NLOS already
+        // has its power reduced by K/(K+1) on the first cluster
+        if (losInd && !isO2I && tapCount > 0) {
             float K = linkParams[lspReadIdx].K;
             float K_R = powf(10.0f, K / 10.0f);
             float los_scale = sqrtf(K_R / (K_R + 1.0f));
-            // NLOS already been scaled by subtracting K/(K+1) from first cluster power
-            
-            // eq 7.1-7/-8/-15: map GCS LOS angles into each panel's LCS
-            // (orientation: [1]=bearing alpha, [0]=downtilt beta, [2]=roll gamma)
+
             float theta_LOS_ZOA, phi_LOS_AOA, psi_rx_los;
             gcsToLcs(utAntPanelOrientation[1], utAntPanelOrientation[0] - 90.0f, utAntPanelOrientation[2],
                      linkParams[lspReadIdx].theta_LOS_ZOA, linkParams[lspReadIdx].phi_LOS_AOA,
@@ -1097,99 +1386,44 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
             gcsToLcs(cellAntPanelOrientation[1], cellAntPanelOrientation[0], cellAntPanelOrientation[2],
                      linkParams[lspReadIdx].theta_LOS_ZOD, linkParams[lspReadIdx].phi_LOS_AOD,
                      theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los);
-            // Uncorrected GCS arrival angles for the Doppler term (same frame as UT velocity)
             float theta_LOS_ZOA_gcs = linkParams[lspReadIdx].theta_LOS_ZOA;
             float phi_LOS_AOA_gcs = linkParams[lspReadIdx].phi_LOS_AOA;
-            float d_3d = linkParams[lspReadIdx].d3d;
+            // Under Procedure A the Doppler term carries the LOS phase change of the moving
+            // UT, so the eq 7.5-29 distance phase stays at the drop's distance
+            const float d_3d = sysConfig->enable_procedure_a ? clusterParams[lspReadIdx].losPhaseD3d
+                                                             : linkParams[lspReadIdx].d3d;
+            const float losAcc = clusterParams[lspReadIdx].losDopplerPhase;
+            const Tcomplex losRot = make_cuComplex(cosf(losAcc), sinf(losAcc));
 
-            // Calculate LOS component for each antenna pair
+            const uint16_t sparse0 = denseToSparse[0];
             for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
-                // Calculate LOS coefficient with proper antenna orientations
                 Tcomplex H_LOS = calculateLOSCoefficientGPU<Tcomplex>(
                     utAntPanelConfig, utAntIdx, theta_LOS_ZOA, phi_LOS_AOA, psi_rx_los,
                     cellAntPanelConfig, bsAntIdx, theta_LOS_ZOD, phi_LOS_AOD, psi_tx_los,
                     theta_LOS_ZOA_gcs, phi_LOS_AOA_gcs,
-                    snapshotTime, utVelocityPolar, cmnLinkParams->lambda_0, d_3d
+                    snapshotTime - clusterParams[lspReadIdx].phaseRefTime,
+                    utVelocityPolar,
+                    cmnLinkParams->lambda_0, d_3d
                 );
-                
-                // Combine LOS and NLOS components at first tap (like CPU reference)
-                int tap0Idx = utAntIdx * N_MAX_TAPS + 0;  // only UE antenna dimension
-                Tcomplex nlos_component = H_link_ue[tap0Idx];
-                
-#ifdef SLS_DEBUG_
-                // NaN detection for LOS and NLOS components
-                if (isnan(H_LOS.x) || isnan(H_LOS.y) || 
-                    isinf(H_LOS.x) || isinf(H_LOS.y)) {
-                    printf("ERROR: Invalid LOS component - Real: %f, Imag: %f (activeLinkIdx=%u, utAnt=%u, bsAnt=%u)\n",
-                           H_LOS.x, H_LOS.y, activeLinkIdx, utAntIdx, bsAntIdx);
-                    printf("  K_R: %f, d_3d: %f\n", K_R, d_3d);
-                }
-                if (isnan(nlos_component.x) || isnan(nlos_component.y) || 
-                    isinf(nlos_component.x) || isinf(nlos_component.y)) {
-                    printf("ERROR: Invalid NLOS component - Real: %f, Imag: %f (activeLinkIdx=%u, utAnt=%u, bsAnt=%u)\n",
-                           nlos_component.x, nlos_component.y, activeLinkIdx, utAntIdx, bsAntIdx);
-                }
-#endif
-                
-                // Combine LOS and NLOS (NLOS already has correct power from cluster processing)
-                Tcomplex combined = make_cuComplex(
-                    los_scale * H_LOS.x + nlos_component.x,
-                    los_scale * H_LOS.y + nlos_component.y
-                );
-                
-#ifdef SLS_DEBUG_
-                // NaN detection for final combined coefficient
-                if (isnan(combined.x) || isnan(combined.y) || 
-                    isinf(combined.x) || isinf(combined.y)) {
-                    printf("ERROR: Invalid combined LOS+NLOS coefficient - Real: %f, Imag: %f (activeLinkIdx=%u, utAnt=%u, bsAnt=%u)\n",
-                           combined.x, combined.y, activeLinkIdx, utAntIdx, bsAntIdx);
-                    printf("  K_R: %f, los_scale: %f\n", K_R, los_scale);
-                }
-#endif
-                H_link_ue[tap0Idx] = combined;
+                H_LOS = cuCmulf(H_LOS, losRot);
+                Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparse0];
+                dst = make_cuComplex(los_scale * H_LOS.x + dst.x, los_scale * H_LOS.y + dst.y);
             }
         }
 
         // Apply large scale fading (like CPU reference) if not disabled
         if (sysConfig->disable_pl_shadowing != 1) {
-            // The sign of the shadow fading is defined so that positive SF means more received power at UT than predicted by the path loss model
+            // Positive SF means more received power at UT than predicted by the path loss model
             float pathGain = -(linkParams[lspReadIdx].pathloss - linkParams[lspReadIdx].SF);
             float path_scale = powf(10.0f, pathGain / 20.0f);
-            
-            // Apply path scaling to current BS antenna's coefficients
             for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
-                for (uint16_t tap = 0; tap < N_MAX_TAPS; tap++) {
-                    int hlinkIndex = utAntIdx * N_MAX_TAPS + tap;
-                    H_link_ue[hlinkIndex] = make_cuComplex(
-                        H_link_ue[hlinkIndex].x * path_scale,
-                        H_link_ue[hlinkIndex].y * path_scale);
+                for (uint16_t tap = 0; tap < numUniqueTaps; tap++) {
+                    Tcomplex& dst = cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + tap];
+                    dst = make_cuComplex(dst.x * path_scale, dst.y * path_scale);
                 }
             }
         }
-
-        // Step 3: Initialize cirCoe to zero and combine H_link coefficients (like CPU reference)
-        // Access cirCoe directly from activeLinkParams - it already points to the correct memory location
-        Tcomplex* cirCoeBase = &cirCoe[snapshotOffset];
-        
-        // Initialize cirCoe to zero
-        for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
-            for (uint16_t tap = 0; tap < N_MAX_TAPS; tap++) {
-                cirCoeBase[(utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + tap] = make_cuComplex(0.0f, 0.0f);
-            }
-        }
-    
-        // Step 4: Combine H_link dense slots into cirCoe at their sparse (sorted-unique) tap
-        // positions so cirCoe rows stay aligned with cirNormDelay; coefficients whose raster
-        // taps collide accumulate into the same sparse slot
-        for (uint16_t denseIdx = 0; denseIdx < tapCount; denseIdx++) {
-            uint16_t sparseIdx = denseToSparse[denseIdx];
-            for (uint16_t utAntIdx = 0; utAntIdx < nUtAnt; utAntIdx++) {
-                int hlinkSrcIdx = utAntIdx * N_MAX_TAPS + denseIdx;  // Source from H_link_ue
-                int cirCoeDstIdx = (utAntIdx * nCellAnt + bsAntIdx) * N_MAX_TAPS + sparseIdx;  // Destination in full layout
-                cirCoeBase[cirCoeDstIdx] = cuCaddf(cirCoeBase[cirCoeDstIdx], H_link_ue[hlinkSrcIdx]);
-            }
-        }
-    } // End of strided BS-antenna loop (bounded shared memory; supports nCellAnt > blockDim.x)
+    } // End of strided BS-antenna loop
 
     __syncthreads();
 
@@ -1207,6 +1441,20 @@ __global__ __launch_bounds__(256, 2) void generateCIRKernel(const activeLink<Tco
 }
 
 // Host function to launch the GPU kernels
+template <typename Tscalar, typename Tcomplex>
+void slsChan<Tscalar, Tcomplex>::procedureAUpdateGPU(float tNow, float dt)
+{
+    const uint32_t threadsPerBlock = std::min(256u, m_topology.nUT);
+    const uint32_t numBlocks = (m_topology.nUT + threadsPerBlock - 1) / threadsPerBlock;
+    procedureAKernel<<<dim3(m_topology.nSite, numBlocks), dim3(threadsPerBlock), 0, m_strm>>>(
+        m_d_utParams, m_d_linkParams, m_d_cmnLinkParams, m_d_clusterParams, m_topology.nUT, tNow,
+        dt, m_randSeed);
+    CHECK_CUDAERROR(cudaGetLastError());
+    CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
+                                    m_clusterParams.size() * sizeof(ClusterParams),
+                                    cudaMemcpyDeviceToHost, m_strm));
+}
+
 template <typename Tscalar, typename Tcomplex>
 void slsChan<Tscalar, Tcomplex>::calClusterRayGPU()
 {
@@ -1313,6 +1561,12 @@ void slsChan<Tscalar, Tcomplex>::generateCIRGPU()
         return;
     }
 
+    for (const auto& panel : *m_antPanelConfig) {
+        if (panel.antSize[4] > CIR_MAX_POL) {
+            throw std::runtime_error("generateCIRKernel supports at most two polarizations");
+        }
+    }
+
     // Launch kernel: parallelize the BS-antenna loop across threads, capped at
     // CIR_MAX_THREADS. Antennas beyond the cap are covered by the kernel's strided loop,
     // so nBsAnt > CIR_MAX_THREADS (massive MIMO) still launches and shared-memory usage
@@ -1322,16 +1576,23 @@ void slsChan<Tscalar, Tcomplex>::generateCIRGPU()
     uint32_t threadsPerBlock = m_cmnLinkParams.nBsAnt;
     if (threadsPerBlock > CIR_MAX_THREADS) threadsPerBlock = CIR_MAX_THREADS;
     if (threadsPerBlock == 0) threadsPerBlock = 1;
-    // Shared memory: each thread owns one H_link_ue slice = nUtAnt * N_MAX_TAPS * sizeof(Tcomplex)
-    const size_t perThreadSharedBytes = (size_t)m_cmnLinkParams.nUeAnt * N_MAX_TAPS * sizeof(Tcomplex);
+    // Shared memory: the per-cluster ray tables of the block, then one [nUtAnt] tap slot
+    // per thread
+    const size_t perThreadSharedBytes = (size_t)m_cmnLinkParams.nUeAnt * sizeof(Tcomplex);
+    const size_t rayTableBytes =
+        ClusterParams::MAX_RAYS *
+        ((size_t)m_cmnLinkParams.nUeAnt * 4 + 2 + CIR_MAX_POL * 4 + 3) * sizeof(float);
+    const size_t slotBudget = static_cast<size_t>(m_cirSharedBudget) > rayTableBytes
+                                  ? static_cast<size_t>(m_cirSharedBudget) - rayTableBytes
+                                  : 0;
 
     // Cap the block so the launch fits the achieved shared-memory budget; the kernel's
     // strided BS-antenna loop covers the antennas a smaller block no longer owns 1:1.
     const uint32_t maxThreadsBySharedMem =
-        static_cast<uint32_t>(static_cast<size_t>(m_cirSharedBudget) / perThreadSharedBytes);
+        static_cast<uint32_t>(slotBudget / perThreadSharedBytes);
     if (maxThreadsBySharedMem == 0) {
         fprintf(stderr,
-                "ERROR: generateCIRKernel H_link_ue slice (%zu bytes/thread, nUeAnt=%u) exceeds "
+                "ERROR: generateCIRKernel tap slot (%zu bytes/thread, nUeAnt=%u) and ray tables exceed "
                 "the dynamic shared-memory budget (%d bytes); not launching\n",
                 perThreadSharedBytes, m_cmnLinkParams.nUeAnt, m_cirSharedBudget);
         throw std::runtime_error(
@@ -1339,7 +1600,7 @@ void slsChan<Tscalar, Tcomplex>::generateCIRGPU()
     } else if (threadsPerBlock > maxThreadsBySharedMem) {
         threadsPerBlock = maxThreadsBySharedMem;
     }
-    const size_t sharedMemBytes = (size_t)threadsPerBlock * perThreadSharedBytes;
+    const size_t sharedMemBytes = rayTableBytes + (size_t)threadsPerBlock * perThreadSharedBytes;
 
     dim3 blockDim(threadsPerBlock);
     dim3 gridDim(numActiveLinks, m_simConfig->n_snapshot_per_slot);

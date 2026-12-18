@@ -21,6 +21,7 @@
 #include <curand_kernel.h>
 #include <curand.h>
 #include <cassert>
+#include <stdexcept>
 #include <cstdint>
 #include <hdf5.h>
 #include <limits>
@@ -249,6 +250,7 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
     // Use previous refTime to compute mobility delta_t.
     // This prevents integrating mobility from time 0 on every run().
     float mobilityRefTime = refTime;
+    const bool hadPrevRefTime = m_hasPrevRefTime;
     if (m_hasPrevRefTime) {
         mobilityRefTime = m_prevRefTime;
         // Guard against non-monotonic time to avoid negative delta_t in mobility helpers.
@@ -276,7 +278,11 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
         // point inherits that first condition (observed: 100% LOS across a REM map).
         // Scoped to the teleport path only: the continuous-mobility branch below must
         // keep its spatially-consistent LOS state rather than redraw it each TTI.
-        m_updateLosState = true;
+        // Under Procedure A, utNewLoc is the UT's trajectory instead: the LOS state stays
+        // with the drop.
+        if (!(m_sysConfig && m_sysConfig->enable_procedure_a)) {
+            m_updateLosState = true;
+        }
     }
 
     // Update UT velocities if provided
@@ -537,10 +543,43 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
         CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
     }
 
+    // Procedure A moves the drop's clusters before the link geometry moves to refTime
+    if (m_sysConfig && m_sysConfig->enable_procedure_a && hadPrevRefTime) {
+        if (m_sysConfig->enable_per_tti_lsp != 0 || m_simConfig->cpu_only_mode != 0) {
+            throw std::runtime_error("enable_procedure_a requires enable_per_tti_lsp = 0 and GPU mode");
+        }
+        procedureAUpdateGPU(refTime, refTime - mobilityRefTime);
+    }
+
     // Regenerate large scale parameters if not in continuous fading mode or location changed
-    if (needLinkUpdate) {
-        m_updatePLAndPenetrationLoss = m_sysConfig->enable_per_tti_lsp >= 1;
-        m_updateAllLSPs = m_sysConfig->enable_per_tti_lsp == 2;
+    // A regeneration armed by setLosOverride() or reset() must survive the per-run
+    // flags, or the LSPs and clusters keep the LOS state they were drawn with
+    const bool armedRegen = m_updateAllLSPs;
+    // Under Procedure A a masked regeneration redraws only the links whose LOS override
+    // changed: move the geometry of every link first, keep a copy, regenerate, then put
+    // the unchanged links back
+    const bool maskedRegen = armedRegen && m_sysConfig && m_sysConfig->enable_procedure_a &&
+                             !m_regenMask.empty() && m_simConfig->cpu_only_mode == 0;
+    std::vector<LinkParams> keptLinks;
+    std::vector<ClusterParams> keptClusters;
+    if (maskedRegen) {
+        m_updatePLAndPenetrationLoss = false;
+        m_updateAllLSPs = false;
+        const bool losState = m_updateLosState;
+        m_updateLosState = false;
+        calLinkParamGPU();
+        CHECK_CUDAERROR(cudaMemcpyAsync(m_clusterParams.data(), m_d_clusterParams,
+                                        m_clusterParams.size() * sizeof(ClusterParams),
+                                        cudaMemcpyDeviceToHost, m_strm));
+        CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
+        keptLinks = m_linkParams;
+        keptClusters = m_clusterParams;
+        m_updateLosState = losState;
+    }
+    if (needLinkUpdate || armedRegen) {
+        m_updatePLAndPenetrationLoss =
+            armedRegen || m_updatePLAndPenetrationLoss || m_sysConfig->enable_per_tti_lsp >= 1;
+        m_updateAllLSPs = armedRegen || m_sysConfig->enable_per_tti_lsp == 2;
         if (m_simConfig->cpu_only_mode == 1) {
             calLinkParam();
         } else {
@@ -555,6 +594,25 @@ void slsChan<Tscalar, Tcomplex>::run(const float refTime,
         } else {
             calClusterRayGPU();
         }
+    }
+
+    if (maskedRegen) {
+        CHECK_CUDAERROR(cudaStreamSynchronize(m_strm));
+        for (size_t i = 0; i < m_regenMask.size(); ++i) {
+            if (!m_regenMask[i]) {
+                m_linkParams[i] = keptLinks[i];
+                m_clusterParams[i] = keptClusters[i];
+            }
+        }
+        CHECK_CUDAERROR(cudaMemcpyAsync(m_d_linkParams, m_linkParams.data(),
+                                        m_linkParams.size() * sizeof(LinkParams),
+                                        cudaMemcpyHostToDevice, m_strm));
+        CHECK_CUDAERROR(cudaMemcpyAsync(m_d_clusterParams, m_clusterParams.data(),
+                                        m_clusterParams.size() * sizeof(ClusterParams),
+                                        cudaMemcpyHostToDevice, m_strm));
+    }
+    if (armedRegen) {
+        m_regenMask.clear();
     }
 
     // reset update flags
@@ -759,6 +817,7 @@ void slsChan<Tscalar, Tcomplex>::reset()
     m_updatePLAndPenetrationLoss = true;
     m_updateAllLSPs = true;
     m_updateLosState = true;  // Reset LOS state so it will be regenerated
+    m_regenMask.clear();      // a reset redraws every link
     // those flags will be reset in run()
 }
 
@@ -2430,54 +2489,12 @@ slsChan<Tscalar, Tcomplex>::~slsChan()
             CHECK_CURESULT_NOEXCEPT(cuMemFree(
                 reinterpret_cast<CUdeviceptr>(m_d_losOverride)));
         }
+        if (m_d_linkSiteXy) {
+            CHECK_CURESULT_NOEXCEPT(cuMemFree(
+                reinterpret_cast<CUdeviceptr>(m_d_linkSiteXy)));
+        }
         if (m_d_antPanelConfigs) cudaFree(m_d_antPanelConfigs);
         if (m_d_activeLinkParams) cudaFree(m_d_activeLinkParams);
-        // Clean up CRN arrays
-        if (m_d_crnLos) {
-            if (m_crnGridsAllocated) {
-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnLosLsp;
-                std::vector<float*> losGrids(nGrids);
-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
-                    losGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnLos),
-                    nGrids * sizeof(float*)));
-                for (float* grid : losGrids) {
-                    if (grid) {
-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
-                    }
-                }
-            }
-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnLos)));
-        }
-        if (m_d_crnNlos) {
-            if (m_crnGridsAllocated) {
-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnNlosLsp;
-                std::vector<float*> nlosGrids(nGrids);
-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
-                    nlosGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnNlos),
-                    nGrids * sizeof(float*)));
-                for (float* grid : nlosGrids) {
-                    if (grid) {
-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
-                    }
-                }
-            }
-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnNlos)));
-        }
-        if (m_d_crnO2i) {
-            if (m_crnGridsAllocated) {
-                const size_t nGrids = static_cast<size_t>(m_crnAllocatedNSite) * m_nCrnO2iLsp;
-                std::vector<float*> o2iGrids(nGrids);
-                CHECK_CURESULT_NOEXCEPT(cuMemcpyDtoH(
-                    o2iGrids.data(), reinterpret_cast<CUdeviceptr>(m_d_crnO2i),
-                    nGrids * sizeof(float*)));
-                for (float* grid : o2iGrids) {
-                    if (grid) {
-                        CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(grid)));
-                    }
-                }
-            }
-            CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_crnO2i)));
-        }
         if (m_d_corrDistLos) {
             CHECK_CURESULT_NOEXCEPT(cuMemFree(reinterpret_cast<CUdeviceptr>(m_d_corrDistLos)));
         }
@@ -2535,11 +2552,9 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
         m_d_linkParams = nullptr;
         m_d_clusterParams = nullptr;
         m_d_losOverride = nullptr;
+        m_d_linkSiteXy = nullptr;
         m_d_antPanelConfigs = nullptr;
         m_d_activeLinkParams = nullptr;
-        m_d_crnLos = nullptr;
-        m_d_crnNlos = nullptr;
-        m_d_crnO2i = nullptr;
         m_d_curandStates = nullptr;
         m_d_stParams = nullptr;
         m_d_spstParams = nullptr;
@@ -2574,31 +2589,10 @@ void slsChan<Tscalar, Tcomplex>::allocateStaticGpuMem()
     m_d_corrDistNlos = nullptr;
     m_d_corrDistO2i = nullptr;
     
-    // Initialize CRN allocated size tracker
-    const uint16_t nSite = m_topology.nSite;
-    m_crnAllocatedNSite = nSite;
-    m_crnGridsAllocated = false;  // Individual grids will be allocated on first generateCRNGPU() call
     const uint8_t includeDeltaTau = m_sysConfig->enable_propagation_delay != 0 ? 1 : 0;
     m_nCrnLosLsp = 7 + includeDeltaTau;
     m_nCrnNlosLsp = 6 + includeDeltaTau;
     m_nCrnO2iLsp = 6 + includeDeltaTau;
-    
-    // Calculate CRN grid size based on spatial bounds (similar to CPU code)
-    m_crnGridSize = (uint32_t)((m_maxX - m_minX + 1.0f) * (m_maxY - m_minY + 1.0f));
-    
-    // Allocate GPU memory for CRN pointer arrays with proper nSite multiplier
-    CUdeviceptr crnLosAllocation{};
-    CUdeviceptr crnNlosAllocation{};
-    CUdeviceptr crnO2iAllocation{};
-    CHECK_CURESULT(cuMemAlloc(&crnLosAllocation, nSite * m_nCrnLosLsp * sizeof(float*)));
-    CHECK_CURESULT(cuMemAlloc(&crnNlosAllocation, nSite * m_nCrnNlosLsp * sizeof(float*)));
-    CHECK_CURESULT(cuMemAlloc(&crnO2iAllocation, nSite * m_nCrnO2iLsp * sizeof(float*)));
-    m_d_crnLos = reinterpret_cast<float**>(crnLosAllocation);
-    m_d_crnNlos = reinterpret_cast<float**>(crnNlosAllocation);
-    m_d_crnO2i = reinterpret_cast<float**>(crnO2iAllocation);
-    
-    // Initialize CRN seed
-    m_crnSeed = m_randSeed;  // Fixed seed for reproducible results
     
     // Allocate GPU memory for correlation distances
     CUdeviceptr corrDistLosAllocation{};

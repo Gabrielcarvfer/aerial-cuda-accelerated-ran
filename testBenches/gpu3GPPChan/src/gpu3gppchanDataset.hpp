@@ -378,6 +378,7 @@ struct SystemLevelConfig {
     uint8_t disable_pl_shadowing = 0;  // 0: calculate, 1: disable
     uint8_t disable_small_scale_fading = 0;  // 0: calculate, 1: disable
     uint8_t enable_per_tti_lsp = 1;  // 0: disable, 1: update PL/O2I/shadowing, 2: update all
+    uint8_t enable_procedure_a = 0;  // 1: evolve the drop's clusters between run() calls per TR 38.901 7.6.3.2 Procedure A (requires enable_per_tti_lsp = 0, GPU mode)
     uint8_t enable_propagation_delay = 1;  // 0: disable propagation delay in CIR generation, 1: enable propagation delay in CIR generation. Propagation delay is link-specific, distance / speed of light
     
     // UE Mobility and Wrap-Around configuration
